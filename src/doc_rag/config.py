@@ -24,7 +24,7 @@ class PathsConfig(BaseModel):
 
 class LLMConfig(BaseModel):
     backend: Literal["llama-server", "llama-cpp-python"] = "llama-server"
-    base_url: str = "http://127.0.0.1:9092/v1"
+    base_url: str = "http://127.0.0.1:9992/v1"
     api_key: str = "not-needed"
     model: str = "MiniCPM5-2B-Q4_K_M"
     model_path: str = "models/MiniCPM5-2B-Q4_K_M.gguf"
@@ -47,7 +47,7 @@ class LLMConfig(BaseModel):
 
 class EmbeddingConfig(BaseModel):
     provider: Literal["llama-server", "fastembed", "hash"] = "llama-server"
-    base_url: str = "http://127.0.0.1:9092/v1"
+    base_url: str = "http://127.0.0.1:9992/v1"
     api_key: str = "not-needed"
     model: str = "MiniCPM5-2B-Q4_K_M"
     fastembed_model: str = "BAAI/bge-small-en-v1.5"

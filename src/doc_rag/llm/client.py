@@ -150,7 +150,7 @@ class LLMClient:
 
         parsed = urlparse(self.config.base_url)
         host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 9092
+        port = parsed.port or 9992
         cmd = [
             binary,
             "-m",

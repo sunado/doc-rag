@@ -16,8 +16,8 @@ hash_file = ".data/hashes.json"
 [llm]
 # Backend: "llama-server" (standard llama.cpp OpenAI HTTP server, recommended) or "llama-cpp-python"
 backend = "llama-server"
-# Standard llama.cpp server URL (default port 9092 via scripts/start_llama_server.sh)
-base_url = "http://127.0.0.1:9092/v1"
+# Standard llama.cpp server URL (default port 9992 via scripts/start_llama_server.sh)
+base_url = "http://127.0.0.1:9992/v1"
 api_key = "not-needed"
 # Model name (for llama-server) or GGUF path (for llama-cpp-python / auto-start)
 model = "MiniCPM5-2B-Q4_K_M"
@@ -41,7 +41,7 @@ llama_server_bin = "llama-server"
 # - "fastembed": lightweight local ONNX embeddings (requires optional extra `embeddings-local`)
 # - "hash": zero-dependency local feature-hashing fallback (useful for offline smoke tests)
 provider = "llama-server"
-base_url = "http://127.0.0.1:9092/v1"
+base_url = "http://127.0.0.1:9992/v1"
 api_key = "not-needed"
 model = "MiniCPM5-2B-Q4_K_M"
 # Vector dimension (must match the embedding model; changing requires re-indexing)

@@ -5,7 +5,7 @@ set -euo pipefail
 #   1. Ensures `uv` is available (installs locally into ./.tools/uv if missing)
 #   2. Creates local ./.venv and installs doc-rag + dependencies
 #   3. Installs PaddleOCR (CPU or CUDA) and pre-downloads PaddleOCR models locally
-#   4. Sets executable permissions on helper scripts and creates default doc_rag.toml (port 9092)
+#   4. Sets executable permissions on helper scripts and creates default doc_rag.toml (port 9992)
 #
 # Usage:
 #   ./scripts/setup_rag.sh [cpu|cuda]
@@ -162,7 +162,7 @@ PYEOF
   fi
 fi
 
-# 5. Make scripts executable and initialize local default doc_rag.toml (port 9092) if absent
+# 5. Make scripts executable and initialize local default doc_rag.toml (port 9992) if absent
 chmod +x "$SCRIPT_DIR/start_llama_server.sh" "$SCRIPT_DIR/setup_rag.sh" "$SCRIPT_DIR/doc_rag.sh"
 if [ -f "$PROJECT_ROOT/doc_rag" ]; then
   chmod +x "$PROJECT_ROOT/doc_rag"
@@ -180,7 +180,7 @@ echo "Add doc_rag to your PATH manually:"
 echo "  export PATH=\"$PROJECT_ROOT:$PROJECT_ROOT/scripts:\$PATH\""
 echo ""
 echo "Next steps:"
-echo "  1. Start llama.cpp server (auto-downloads llama-server + MiniCPM5 GGUF on port 9092):"
+echo "  1. Start llama.cpp server (auto-downloads llama-server + MiniCPM5 GGUF on port 9992):"
 echo "       $SCRIPT_DIR/start_llama_server.sh $MODE"
 echo "  2. Run doc_rag from anywhere:"
 echo "       doc_rag doctor"

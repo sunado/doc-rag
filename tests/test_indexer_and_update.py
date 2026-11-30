@@ -211,16 +211,16 @@ enabled = false
     assert "guide.md" in res_status.stdout
 
 
-def test_default_port_9092_and_sibling_temp_and_data_layout(tmp_path: Path, monkeypatch) -> None:
+def test_default_port_9992_and_sibling_temp_and_data_layout(tmp_path: Path, monkeypatch) -> None:
     cfg = AppConfig()
-    assert cfg.llm.base_url == "http://127.0.0.1:9092/v1"
-    assert cfg.embedding.base_url == "http://127.0.0.1:9092/v1"
+    assert cfg.llm.base_url == "http://127.0.0.1:9992/v1"
+    assert cfg.embedding.base_url == "http://127.0.0.1:9992/v1"
 
     parent_dir = tmp_path / "workspace"
     target_dir = parent_dir / "my_docs"
     target_dir.mkdir(parents=True)
     doc_file = target_dir / "handbook.md"
-    doc_file.write_text("# Handbook\n\nDefault llama-server runs on port 9092.\n", encoding="utf-8")
+    doc_file.write_text("# Handbook\n\nDefault llama-server runs on port 9992.\n", encoding="utf-8")
 
     # Use local hash embedding via env var so test runs offline without touching sibling layout
     monkeypatch.setenv("DOC_RAG_EMBEDDING_PROVIDER", "hash")
@@ -248,7 +248,7 @@ def test_default_port_9092_and_sibling_temp_and_data_layout(tmp_path: Path, monk
     # Search using --target resolves sibling .data/knowledge_graph.db automatically
     res_search = runner.invoke(
         app,
-        ["search", "port 9092", "--target", str(target_dir), "--no-llm", "--json"],
+        ["search", "port 9992", "--target", str(target_dir), "--no-llm", "--json"],
     )
     assert res_search.exit_code == 0, res_search.stdout
     payload = json.loads(res_search.stdout)

@@ -430,7 +430,7 @@ hash_file = ".data/hashes.json"
 
 [llm]
 backend = "llama-server"
-base_url = "http://127.0.0.1:9092/v1"
+base_url = "http://127.0.0.1:9992/v1"
 model = "MiniCPM5-2B-Q4_K_M"
 model_path = "models/MiniCPM5-2B-Q4_K_M.gguf"
 device = "{device}"
@@ -442,7 +442,7 @@ max_tokens = 2048
 
 [embedding]
 provider = "llama-server"
-base_url = "http://127.0.0.1:9092/v1"
+base_url = "http://127.0.0.1:9992/v1"
 model = "MiniCPM5-2B-Q4_K_M"
 dimension = 768
 fallback_to_hash = true

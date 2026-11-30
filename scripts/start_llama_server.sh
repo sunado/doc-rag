@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Local-first llama.cpp server launcher for doc-rag:
-#   1. Checks if llama-server is already running on HOST:PORT (default 127.0.0.1:9092)
+#   1. Checks if llama-server is already running on HOST:PORT (default 127.0.0.1:9992)
 #   2. Auto-downloads prebuilt llama-server into ./.tools/llama.cpp if not installed
 #   3. Auto-downloads MiniCPM5 4-bit GGUF into ./models if not present
 #   4. Starts llama-server (foreground by default, or background with --background / BACKGROUND=1)
@@ -11,7 +11,7 @@ set -euo pipefail
 #   ./scripts/start_llama_server.sh [cpu|cuda] [--background]
 #
 # Environment overrides:
-#   HOST=127.0.0.1  PORT=9092  CTX_SIZE=8192
+#   HOST=127.0.0.1  PORT=9992  CTX_SIZE=8192
 #   MODEL_REPO=openbmb/MiniCPM5-2B-GGUF  MODEL_FILE=MiniCPM5-2B-Q4_K_M.gguf
 #   LLAMA_DIR=./.tools/llama.cpp  MODEL_DIR=./models  BACKGROUND=0
 
@@ -36,7 +36,7 @@ for arg in "$@"; do
       ;;
     -h|--help)
       echo "Usage: $0 [cpu|cuda] [--background]"
-      echo "Defaults: MODE=cpu, HOST=127.0.0.1, PORT=9092"
+      echo "Defaults: MODE=cpu, HOST=127.0.0.1, PORT=9992"
       exit 0
       ;;
     *)
@@ -48,7 +48,7 @@ for arg in "$@"; do
 done
 
 HOST="${HOST:-127.0.0.1}"
-PORT="${PORT:-9092}"
+PORT="${PORT:-9992}"
 CTX_SIZE="${CTX_SIZE:-8192}"
 MODEL_DIR="${MODEL_DIR:-$PROJECT_ROOT/models}"
 MODEL_REPO="${MODEL_REPO:-openbmb/MiniCPM5-2B-GGUF}"
@@ -114,73 +114,96 @@ download_llama_server() {
     exit 1
   fi
 
-  local release_json asset_info
-  release_json="$(curl -fsSL \
+  local release_json_file asset_lines
+  release_json_file="$(mktemp)"
+  trap 'rm -f "$release_json_file"' RETURN
+
+  curl -fsSL \
     -H "User-Agent: doc-rag-installer" \
     -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")"
+    -o "$release_json_file" \
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
 
-  asset_info="$(printf '%s' "$release_json" | "$py_bin" - "$MODE" <<'PYEOF'
+  asset_lines="$("$py_bin" - "$MODE" "$release_json_file" <<'PYEOF'
 import json, platform, sys
 
 mode = sys.argv[1].lower()
+release_path = sys.argv[2]
 machine = platform.machine().lower()
 arch = "arm64" if machine in ("aarch64", "arm64") else "x64"
 
-release = json.load(sys.stdin)
-assets = release.get("assets", [])
+with open(release_path, "r", encoding="utf-8") as f:
+    releases = json.load(f)
+if isinstance(releases, dict):
+    releases = [releases]
 
-def pick_asset():
-    ubuntu_assets = [
+accel_tags = ("cuda", "vulkan", "rocm", "sycl", "opencl", "kompute", "openvino", "zdnn")
+
+def pick_from_release(assets):
+    ubuntu_bins = [
         a for a in assets
-        if "ubuntu" in a["name"].lower()
-        and arch in a["name"].lower()
+        if a["name"].lower().startswith("llama-")
+        and "bin-ubuntu-" in a["name"].lower()
+        and f"-{arch}." in a["name"].lower()
         and (a["name"].endswith(".tar.gz") or a["name"].endswith(".zip"))
     ]
     if mode == "cuda":
-        cuda_assets = [a for a in ubuntu_assets if "cuda" in a["name"].lower()]
-        if cuda_assets:
-            # Prefer highest CUDA version available (sorted descending by filename)
-            cuda_assets.sort(key=lambda a: a["name"], reverse=True)
-            return cuda_assets[0]
-    # CPU (or fallback if no CUDA Linux binary exists for arch)
-    cpu_assets = [
-        a for a in ubuntu_assets
-        if not any(tag in a["name"].lower() for tag in ("cuda", "vulkan", "rocm", "sycl", "opencl", "kompute"))
+        cuda_bins = [a for a in ubuntu_bins if "-cuda-" in a["name"].lower()]
+        if cuda_bins:
+            # Prefer CUDA 12.x if present (broadest driver compatibility), else newest
+            cuda_bins.sort(key=lambda a: (0 if "cuda-12" in a["name"].lower() else 1, a["name"]))
+            chosen = cuda_bins[0]
+            # Also locate matching cudart runtime archive if available
+            suffix = chosen["name"].split("bin-ubuntu-", 1)[1]
+            cudart = next(
+                (a for a in assets if a["name"].lower().startswith("cudart-") and a["name"].endswith(suffix)),
+                None,
+            )
+            return [chosen] + ([cudart] if cudart else [])
+    cpu_bins = [
+        a for a in ubuntu_bins
+        if not any(tag in a["name"].lower() for tag in accel_tags)
     ]
-    if cpu_assets:
-        return cpu_assets[0]
-    return ubuntu_assets[0] if ubuntu_assets else None
+    if cpu_bins:
+        return [cpu_bins[0]]
+    return [ubuntu_bins[0]] if ubuntu_bins else []
 
-chosen = pick_asset()
-if not chosen:
+chosen_list = []
+for rel in releases:
+    chosen_list = pick_from_release(rel.get("assets", []))
+    if chosen_list:
+        break
+
+if not chosen_list:
     sys.stderr.write(f"Could not find a Linux {arch} ({mode}) llama.cpp release asset.\n")
     sys.exit(1)
 
-print(chosen["name"] + "\t" + chosen["browser_download_url"])
+for item in chosen_list:
+    print(item["name"] + "\t" + item["browser_download_url"])
 PYEOF
 )"
+  rm -f "$release_json_file"
+  trap - RETURN
 
-  local asset_name asset_url archive_path
-  asset_name="$(echo "$asset_info" | cut -f1)"
-  asset_url="$(echo "$asset_info" | cut -f2)"
-  archive_path="$LLAMA_DIR/$asset_name"
+  while IFS=$'\t' read -r asset_name asset_url; do
+    [ -z "$asset_name" ] && continue
+    local archive_path="$LLAMA_DIR/$asset_name"
+    echo "[start_llama_server] Downloading $asset_name ..."
+    curl -fL --retry 3 -o "${archive_path}.part" "$asset_url"
+    mv "${archive_path}.part" "$archive_path"
 
-  echo "[start_llama_server] Downloading $asset_name ..."
-  curl -fL --retry 3 -o "${archive_path}.part" "$asset_url"
-  mv "${archive_path}.part" "$archive_path"
-
-  echo "[start_llama_server] Extracting $asset_name ..."
-  if [[ "$asset_name" == *.tar.gz ]]; then
-    tar -xzf "$archive_path" -C "$LLAMA_DIR"
-  elif [[ "$asset_name" == *.zip ]]; then
-    if command -v unzip >/dev/null 2>&1; then
-      unzip -o -q "$archive_path" -d "$LLAMA_DIR"
-    else
-      "$py_bin" -m zipfile -e "$archive_path" "$LLAMA_DIR"
+    echo "[start_llama_server] Extracting $asset_name ..."
+    if [[ "$asset_name" == *.tar.gz ]]; then
+      tar -xzf "$archive_path" -C "$LLAMA_DIR"
+    elif [[ "$asset_name" == *.zip ]]; then
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -o -q "$archive_path" -d "$LLAMA_DIR"
+      else
+        "$py_bin" -m zipfile -e "$archive_path" "$LLAMA_DIR"
+      fi
     fi
-  fi
-  rm -f "$archive_path"
+    rm -f "$archive_path"
+  done <<< "$asset_lines"
 }
 
 download_gguf_model() {
@@ -224,7 +247,7 @@ fi
 download_gguf_model
 MODEL_PATH="$MODEL_DIR/$MODEL_FILE"
 
-# 4. Start llama-server on port 9092 (default)
+# 4. Start llama-server on port 9992 (default)
 if [ "$MODE" = "cuda" ]; then
   NGL=99
 else

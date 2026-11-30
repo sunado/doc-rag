@@ -5,7 +5,7 @@ Cross-platform (**Windows & Linux**, **CPU-only or CUDA**) local-first CLI toolk
 ## Features
 
 - **Local-First Setup**: Everything stays inside this folder (`.venv/`, `.tools/uv/`, `.tools/llama.cpp/`, `models/`). Run setup once, then add `doc_rag` to your `PATH` manually to call it from anywhere.
-- **Standard `llama.cpp` LLM Backend (Default Port `9092`)**: [scripts/start_llama_server.sh](scripts/start_llama_server.sh) (Linux) and [scripts/start_llama_server.ps1](scripts/start_llama_server.ps1) (Windows) automatically download `llama-server`, download **MiniCPM5 4-bit GGUF** (`openbmb/MiniCPM5-2B-GGUF` / `MiniCPM5-2B-Q4_K_M.gguf`), and start the server on port **`9092`** if it is not already running.
+- **Standard `llama.cpp` LLM Backend (Default Port `9992`)**: [scripts/start_llama_server.sh](scripts/start_llama_server.sh) (Linux) and [scripts/start_llama_server.ps1](scripts/start_llama_server.ps1) (Windows) automatically download `llama-server`, download **MiniCPM5 4-bit GGUF** (`openbmb/MiniCPM5-2B-GGUF` / `MiniCPM5-2B-Q4_K_M.gguf`), and start the server on port **`9992`** if it is not already running.
 - **PaddleOCR via LLM Tool Calls**: Extracts embedded images (and scanned PDF pages) to `.temp/assets/` and has the LLM invoke `ocr_parse_image` (PaddleOCR / PP-StructureV3) via OpenAI tool calls to parse images and tables into clean **GitHub-Flavored Markdown tables**.
 - **Sibling `.temp` and `.data` Output Layout**: When you run `doc_rag index <target_folder>` (or `update`), `doc_rag` creates `.temp/` and `.data/` at the **same level** as `<target_folder>`:
   ```text
@@ -50,9 +50,9 @@ Add `C:\path\to\doc_rag` (or `C:\path\to\doc_rag\scripts`) to your Windows User 
 
 ---
 
-## Start `llama-server` (Default Port `9092`)
+## Start `llama-server` (Default Port `9992`)
 
-Automatically downloads `llama-server` (into `.tools/llama.cpp/`), downloads `MiniCPM5-2B-Q4_K_M.gguf` (into `models/`), and starts the server on `http://127.0.0.1:9092` if not already running:
+Automatically downloads `llama-server` (into `.tools/llama.cpp/`), downloads `MiniCPM5-2B-Q4_K_M.gguf` (into `models/`), and starts the server on `http://127.0.0.1:9992` if not already running:
 
 **Linux:**
 ```bash
@@ -72,7 +72,7 @@ Automatically downloads `llama-server` (into `.tools/llama.cpp/`), downloads `Mi
 ## CLI Usage (`doc_rag` / `doc_rag.sh` / `doc_rag.bat`)
 
 ```bash
-# Check environment (sqlite-vec, llama-server on port 9092, CUDA, PaddleOCR)
+# Check environment (sqlite-vec, llama-server on port 9992, CUDA, PaddleOCR)
 doc_rag doctor
 
 # Index a document folder (creates sibling .temp/ and .data/ next to my_docs)

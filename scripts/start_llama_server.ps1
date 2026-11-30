@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
   Local-first llama.cpp server launcher for Windows:
-    1. Checks if llama-server is already running on Host:Port (default 127.0.0.1:9092)
+    1. Checks if llama-server is already running on Host:Port (default 127.0.0.1:9992)
     2. Auto-downloads prebuilt llama.cpp Windows release into .tools\llama.cpp if missing
     3. Auto-downloads MiniCPM5 4-bit GGUF into .\models if missing
-    4. Starts llama-server.exe on default port 9092
+    4. Starts llama-server.exe on default port 9992
 .EXAMPLE
   .\scripts\start_llama_server.ps1 -Mode cpu
   .\scripts\start_llama_server.ps1 -Mode cuda
@@ -13,7 +13,7 @@ param(
     [ValidateSet("cpu", "cuda")]
     [string]$Mode = "cpu",
     [string]$HostAddr = "127.0.0.1",
-    [int]$Port = 9092,
+    [int]$Port = 9992,
     [int]$CtxSize = 8192,
     [string]$ModelRepo = "openbmb/MiniCPM5-2B-GGUF",
     [string]$ModelFile = "MiniCPM5-2B-Q4_K_M.gguf",
@@ -55,27 +55,38 @@ if (-not $LlamaBin) {
     New-Item -ItemType Directory -Force -Path $LlamaDir | Out-Null
     Write-Host "[start_llama_server] Downloading latest llama.cpp Windows release ($Mode) into $LlamaDir ..."
     $headers = @{ "User-Agent" = "doc-rag-installer"; "Accept" = "application/vnd.github+json" }
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" -Headers $headers
-    $winAssets = $release.assets | Where-Object { $_.name -match "win" -and $_.name -match "x64" -and $_.name -like "*.zip" }
-
-    if ($Mode -eq "cuda") {
-        $chosen = $winAssets | Where-Object { $_.name -match "cuda" } | Sort-Object name -Descending | Select-Object -First 1
-    }
-    if (-not $chosen) {
-        $chosen = $winAssets | Where-Object { $_.name -match "cpu" } | Select-Object -First 1
-    }
-    if (-not $chosen) {
-        $chosen = $winAssets | Select-Object -First 1
+    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10" -Headers $headers
+    $chosen = $null
+    $cudart = $null
+    foreach ($release in $releases) {
+        $winAssets = $release.assets | Where-Object { $_.name -like "llama-*" -and $_.name -match "bin-win-" -and $_.name -match "-x64\.zip$" }
+        if (-not $winAssets) { continue }
+        if ($Mode -eq "cuda") {
+            $chosen = $winAssets | Where-Object { $_.name -match "cuda-12" } | Select-Object -First 1
+            if (-not $chosen) {
+                $chosen = $winAssets | Where-Object { $_.name -match "-cuda-" } | Sort-Object name -Descending | Select-Object -First 1
+            }
+            if ($chosen) {
+                $suffix = ($chosen.name -split "bin-win-", 2)[1]
+                $cudart = $release.assets | Where-Object { $_.name -like "cudart-*" -and $_.name.EndsWith($suffix) } | Select-Object -First 1
+            }
+        }
+        if (-not $chosen) {
+            $chosen = $winAssets | Where-Object { $_.name -match "-cpu-" } | Select-Object -First 1
+        }
+        if ($chosen) { break }
     }
     if (-not $chosen) {
         throw "Could not locate a Windows x64 llama.cpp release asset."
     }
 
-    $zipPath = Join-Path $LlamaDir $chosen.name
-    Write-Host "[start_llama_server] Downloading $($chosen.name) ..."
-    Invoke-WebRequest -Uri $chosen.browser_download_url -OutFile $zipPath
-    Expand-Archive -Path $zipPath -DestinationPath $LlamaDir -Force
-    Remove-Item $zipPath -Force
+    foreach ($asset in @($chosen, $cudart) | Where-Object { $_ -ne $null }) {
+        $zipPath = Join-Path $LlamaDir $asset.name
+        Write-Host "[start_llama_server] Downloading $($asset.name) ..."
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+        Expand-Archive -Path $zipPath -DestinationPath $LlamaDir -Force
+        Remove-Item $zipPath -Force
+    }
     $LlamaBin = Find-LlamaServer
     if (-not $LlamaBin) { throw "Failed to locate llama-server.exe after extraction." }
 }

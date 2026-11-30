@@ -10,6 +10,10 @@ for %%I in ("%SCRIPT_DIR%..") do set "PROJECT_ROOT=%%~fI"
 set "VENV_SCRIPTS=%PROJECT_ROOT%\.venv\Scripts"
 set "LOCAL_LLAMA_DIR=%PROJECT_ROOT%\.tools\llama.cpp"
 
+REM Avoid PaddlePaddle 3.3.x PIR/oneDNN CPU crash
+if not defined PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT set "PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT=0"
+if not defined FLAGS_use_mkldnn set "FLAGS_use_mkldnn=0"
+
 if exist "%LOCAL_LLAMA_DIR%" (
     for /r "%LOCAL_LLAMA_DIR%" %%F in (llama-server.exe) do (
         set "PATH=%%~dpF;!PATH!"

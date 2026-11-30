@@ -16,6 +16,10 @@ PROJECT_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
 VENV_BIN="$PROJECT_ROOT/.venv/bin"
 LOCAL_LLAMA_DIR="$PROJECT_ROOT/.tools/llama.cpp"
 
+# Avoid PaddlePaddle 3.3.x PIR/oneDNN CPU crash on Linux/Debian 13
+export PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT="${PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT:-0}"
+export FLAGS_use_mkldnn="${FLAGS_use_mkldnn:-0}"
+
 if [ -d "$LOCAL_LLAMA_DIR" ]; then
   LLAMA_FOUND="$(find "$LOCAL_LLAMA_DIR" -maxdepth 3 -type f -name 'llama-server' 2>/dev/null | head -n 1 || true)"
   if [ -n "$LLAMA_FOUND" ]; then

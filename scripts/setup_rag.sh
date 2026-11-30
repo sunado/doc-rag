@@ -80,14 +80,23 @@ if [ "$SKIP_OCR" != "1" ]; then
   # 4. Pre-download PaddleOCR models so first `doc_rag index` run is instant/offline-ready
   if [ "$SKIP_OCR_DOWNLOAD" != "1" ]; then
     echo "[setup_rag] Downloading PaddleOCR models (device=$MODE, lang=$OCR_LANG)..."
+    # Disable oneDNN/MKLDNN on CPU to avoid PaddlePaddle 3.3.x PIR onednn_instruction.cc bug
+    PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT=0 \
+    FLAGS_use_mkldnn=0 \
     "$VENV_DIR/bin/python" - "$MODE" "$OCR_LANG" <<'PYEOF'
-import sys, tempfile
+import os, sys, tempfile
 from pathlib import Path
-from PIL import Image, ImageDraw
 
 mode = sys.argv[1]
 lang = sys.argv[2]
 device = "gpu" if mode == "cuda" else "cpu"
+
+if mode != "cuda":
+    os.environ.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "0")
+    os.environ.setdefault("FLAGS_use_mkldnn", "0")
+
+from PIL import Image, ImageDraw
+import paddleocr
 
 with tempfile.TemporaryDirectory() as tmp:
     img_path = Path(tmp) / "warmup.png"
@@ -96,18 +105,23 @@ with tempfile.TemporaryDirectory() as tmp:
     draw.text((20, 40), "doc-rag OCR warmup", fill=(0, 0, 0))
     img.save(img_path)
 
-    import paddleocr
-
     if hasattr(paddleocr, "PPStructureV3"):
         print("[setup_rag] Initializing PPStructureV3 to download layout & table models...")
         try:
-            pipe = paddleocr.PPStructureV3(
+            v3_kwargs = dict(
                 use_doc_orientation_classify=False,
                 use_doc_unwarping=False,
                 use_textline_orientation=False,
                 use_table_recognition=True,
                 device=device,
             )
+            if mode != "cuda":
+                v3_kwargs["enable_mkldnn"] = False
+            try:
+                pipe = paddleocr.PPStructureV3(**v3_kwargs)
+            except TypeError:
+                v3_kwargs.pop("enable_mkldnn", None)
+                pipe = paddleocr.PPStructureV3(**v3_kwargs)
             list(pipe.predict(input=str(img_path)))
             print("[setup_rag] PPStructureV3 models downloaded successfully.")
             sys.exit(0)
@@ -115,13 +129,22 @@ with tempfile.TemporaryDirectory() as tmp:
             print(f"[setup_rag] PPStructureV3 warmup warning ({exc}); warming up standard PaddleOCR...")
 
     try:
-        ocr = paddleocr.PaddleOCR(lang=lang, device=device)
+        ocr_kwargs = dict(lang=lang, device=device)
+        if mode != "cuda":
+            ocr_kwargs["enable_mkldnn"] = False
+        ocr = paddleocr.PaddleOCR(**ocr_kwargs)
         if hasattr(ocr, "predict"):
             list(ocr.predict(str(img_path)))
         else:
             ocr.ocr(str(img_path))
     except TypeError:
-        ocr = paddleocr.PaddleOCR(use_angle_cls=True, lang=lang, use_gpu=(mode == "cuda"), show_log=False)
+        ocr = paddleocr.PaddleOCR(
+            use_angle_cls=True,
+            lang=lang,
+            use_gpu=(mode == "cuda"),
+            enable_mkldnn=False,
+            show_log=False,
+        )
         ocr.ocr(str(img_path), cls=True)
     print("[setup_rag] PaddleOCR models downloaded successfully.")
 PYEOF

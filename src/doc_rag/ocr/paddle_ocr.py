@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -216,6 +217,15 @@ class PaddleOCRService:
         if self._engine is not None:
             return
 
+        use_gpu = self.config.device == "cuda"
+        device_str = "gpu" if use_gpu else "cpu"
+
+        # Workaround for PaddlePaddle 3.3.x + PaddleX PIR/oneDNN CPU bug:
+        # `ConvertPirAttribute2RuntimeAttribute not support [pir::ArrayAttribute<pir::DoubleAttribute>]`
+        if not use_gpu:
+            os.environ.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "0")
+            os.environ.setdefault("FLAGS_use_mkldnn", "0")
+
         try:
             import paddleocr  # type: ignore[import-not-found]
         except ImportError as exc:
@@ -225,19 +235,23 @@ class PaddleOCRService:
                 "  CUDA: install paddlepaddle-gpu matching your CUDA version, then `pip install paddleocr`"
             ) from exc
 
-        use_gpu = self.config.device == "cuda"
-        device_str = "gpu" if use_gpu else "cpu"
-
         # 1) Try PP-StructureV3 (PaddleOCR 3.x) — best for tables -> Markdown
         if self.config.use_structure_v3 and hasattr(paddleocr, "PPStructureV3"):
             try:
-                self._engine = paddleocr.PPStructureV3(
-                    use_doc_orientation_classify=False,
-                    use_doc_unwarping=False,
-                    use_textline_orientation=False,
-                    use_table_recognition=True,
-                    device=device_str,
-                )
+                v3_kwargs: dict[str, Any] = {
+                    "use_doc_orientation_classify": False,
+                    "use_doc_unwarping": False,
+                    "use_textline_orientation": False,
+                    "use_table_recognition": True,
+                    "device": device_str,
+                }
+                if not use_gpu:
+                    v3_kwargs["enable_mkldnn"] = False
+                try:
+                    self._engine = paddleocr.PPStructureV3(**v3_kwargs)
+                except TypeError:
+                    v3_kwargs.pop("enable_mkldnn", None)
+                    self._engine = paddleocr.PPStructureV3(**v3_kwargs)
                 self._engine_kind = "pp_structure_v3"
                 logger.info("Initialized PaddleOCR PPStructureV3 on %s", device_str)
                 return
@@ -253,6 +267,7 @@ class PaddleOCRService:
                     show_log=False,
                     lang=self.config.lang,
                     use_gpu=use_gpu,
+                    enable_mkldnn=False,
                 )
                 self._engine_kind = "pp_structure_v2"
                 logger.info("Initialized PaddleOCR PPStructure (v2) on %s", device_str)
@@ -262,16 +277,20 @@ class PaddleOCRService:
 
         # 3) Standard PaddleOCR (works in both 2.x and 3.x)
         try:
-            self._engine = paddleocr.PaddleOCR(
-                lang=self.config.lang,
-                device=device_str,
-            )
+            ocr_kwargs: dict[str, Any] = {
+                "lang": self.config.lang,
+                "device": device_str,
+            }
+            if not use_gpu:
+                ocr_kwargs["enable_mkldnn"] = False
+            self._engine = paddleocr.PaddleOCR(**ocr_kwargs)
             self._engine_kind = "paddleocr_v3"
         except TypeError:
             self._engine = paddleocr.PaddleOCR(
                 use_angle_cls=True,
                 lang=self.config.lang,
                 use_gpu=use_gpu,
+                enable_mkldnn=False,
                 show_log=False,
             )
             self._engine_kind = "paddleocr_v2"

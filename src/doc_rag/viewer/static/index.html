@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>doc-rag Lens — Knowledge Graph Viewer</title>
+  <link rel="stylesheet" href="/static/lens.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header Bar (CBM Lens style) -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
+            <polygon points="14,2 25,8.5 25,19.5 14,26 3,19.5 3,8.5" stroke="#38bdf8" stroke-width="1.8" fill="rgba(56,189,248,0.12)"/>
+            <circle cx="14" cy="14" r="3.5" fill="#38bdf8"/>
+            <line x1="14" y1="2" x2="14" y2="10.5" stroke="#818cf8" stroke-width="1.4"/>
+            <line x1="25" y1="19.5" x2="17" y2="15.8" stroke="#818cf8" stroke-width="1.4"/>
+            <line x1="3" y1="19.5" x2="11" y2="15.8" stroke="#818cf8" stroke-width="1.4"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">doc-rag <span class="accent">Lens</span></span>
+          <span id="dbBadge" class="db-badge" title="Knowledge Graph SQLite DB">loading…</span>
+        </div>
+      </div>
+
+      <nav class="mode-tabs" role="tablist">
+        <button class="mode-tab active" data-view="galaxy" role="tab" aria-selected="true">
+          <span class="tab-dot"></span>Galaxy
+        </button>
+        <button class="mode-tab" data-view="explore" role="tab" aria-selected="false">
+          <span class="tab-dot"></span>Explore &amp; Reader
+        </button>
+        <button class="mode-tab" data-view="architecture" role="tab" aria-selected="false">
+          <span class="tab-dot"></span>Architecture
+        </button>
+        <button class="mode-tab" data-view="search" role="tab" aria-selected="false">
+          <span class="tab-dot"></span>Search
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <div class="quick-search-wrap">
+          <input
+            id="quickSearchInput"
+            type="search"
+            placeholder="Jump to entity or file… (/)"
+            autocomplete="off"
+          />
+          <div id="quickSearchDropdown" class="quick-search-dropdown hidden"></div>
+        </div>
+        <div id="statsSummary" class="stats-pill">0 docs · 0 entities</div>
+      </div>
+    </header>
+
+    <!-- Main Content Views -->
+    <main class="workspace">
+      <!-- VIEW 1: GALAXY (Interactive Spatial Graph Canvas) -->
+      <section id="view-galaxy" class="view-panel active">
+        <div class="galaxy-stage">
+          <canvas id="graphCanvas"></canvas>
+
+          <!-- Empty / Loading overlay -->
+          <div id="graphStatusOverlay" class="graph-overlay hidden"></div>
+
+          <!-- Hover tooltip -->
+          <div id="graphTooltip" class="graph-tooltip hidden"></div>
+
+          <!-- Left Floating Controls Panel -->
+          <aside id="galaxyControls" class="floating-panel controls-panel">
+            <div class="panel-header">
+              <span class="panel-title">Lens Controls</span>
+              <button id="toggleControlsBtn" class="icon-btn" title="Collapse controls">‹</button>
+            </div>
+            <div class="panel-body">
+              <div class="control-group">
+                <label class="control-label">Spatial Layout</label>
+                <div class="segmented" id="layoutSegmented">
+                  <button class="seg-btn active" data-layout="galaxy">Galaxy</button>
+                  <button class="seg-btn" data-layout="platforms">Platforms</button>
+                </div>
+              </div>
+
+              <div class="control-group">
+                <label class="control-label">Color By</label>
+                <select id="colorModeSelect" class="select-input">
+                  <option value="type">Entity Type</option>
+                  <option value="community">Community Cluster</option>
+                  <option value="hotspot">Hotspot Gravity</option>
+                  <option value="document">Primary Document</option>
+                </select>
+              </div>
+
+              <div class="control-group">
+                <label class="control-label">Filter Document</label>
+                <select id="docFilterSelect" class="select-input">
+                  <option value="">All Documents</option>
+                </select>
+              </div>
+
+              <div class="control-group">
+                <label class="control-label">Filter Relation</label>
+                <select id="relFilterSelect" class="select-input">
+                  <option value="">All Relations</option>
+                </select>
+              </div>
+
+              <div class="control-group">
+                <label class="control-label">Display</label>
+                <div class="toggle-list">
+                  <label class="toggle-item"><input type="checkbox" id="chkShowDocs" checked /> Document Nodes</label>
+                  <label class="toggle-item"><input type="checkbox" id="chkPulses" checked /> Directional Pulses</label>
+                  <label class="toggle-item"><input type="checkbox" id="chkLabels" checked /> Node Labels</label>
+                  <label class="toggle-item"><input type="checkbox" id="chkCrossDocOnly" /> Cross-Doc Hubs Only</label>
+                </div>
+              </div>
+
+              <div class="control-group">
+                <div class="control-label-row">
+                  <label class="control-label">Entity Types</label>
+                  <button id="resetTypeFiltersBtn" class="link-btn">All</button>
+                </div>
+                <div id="entityTypeChips" class="chip-grid"></div>
+              </div>
+
+              <div class="control-group camera-actions">
+                <button id="btnZoomFit" class="btn-secondary" title="Fit graph (F)">Fit</button>
+                <button id="btnZoomIn" class="btn-secondary" title="Zoom in">+</button>
+                <button id="btnZoomOut" class="btn-secondary" title="Zoom out">−</button>
+                <button id="btnRelayout" class="btn-secondary" title="Re-run layout">↻</button>
+              </div>
+            </div>
+          </aside>
+
+          <!-- Collapsed Controls Re-open Button -->
+          <button id="openControlsBtn" class="floating-open-btn hidden" title="Show Lens Controls">⚙ Controls</button>
+
+          <!-- Bottom Ego-Focus Bar (appears when node selected) -->
+          <div id="egoBar" class="floating-ego-bar hidden">
+            <span id="egoNodeLabel" class="ego-label">Node</span>
+            <label class="toggle-item compact">
+              <input type="checkbox" id="chkEgoFocus" /> Isolate Neighborhood
+            </label>
+            <div class="segmented compact" id="hopsSegmented">
+              <button class="seg-btn active" data-hops="1">1-hop</button>
+              <button class="seg-btn" data-hops="2">2-hop</button>
+              <button class="seg-btn" data-hops="3">3-hop</button>
+            </div>
+            <div class="segmented compact" id="dirSegmented">
+              <button class="seg-btn active" data-dir="both">Both</button>
+              <button class="seg-btn" data-dir="in">In</button>
+              <button class="seg-btn" data-dir="out">Out</button>
+            </div>
+            <button id="egoOpenFileBtn" class="btn-primary compact">Open File Content ↗</button>
+            <button id="egoClearBtn" class="icon-btn" title="Clear selection (Esc)">✕</button>
+          </div>
+
+          <!-- Right Inspector Drawer -->
+          <aside id="inspectorDrawer" class="floating-panel inspector-drawer hidden">
+            <div class="panel-header">
+              <div class="inspector-title-wrap">
+                <span id="inspectorTypeBadge" class="type-badge">ENTITY</span>
+                <h2 id="inspectorTitle" class="inspector-title">Select a node</h2>
+              </div>
+              <button id="closeInspectorBtn" class="icon-btn" title="Close inspector">✕</button>
+            </div>
+            <div id="inspectorBody" class="panel-body inspector-body"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 2: EXPLORE & FILE CONTENT READER -->
+      <section id="view-explore" class="view-panel">
+        <div class="explore-layout">
+          <!-- Left: Document Tree -->
+          <aside class="explore-sidebar">
+            <div class="sidebar-header">
+              <span class="panel-title">Indexed Documents</span>
+              <span id="docTreeCount" class="muted-count">0</span>
+            </div>
+            <div class="sidebar-search">
+              <input id="docTreeFilter" type="search" placeholder="Filter files…" />
+            </div>
+            <div id="docTreeList" class="doc-tree-list"></div>
+          </aside>
+
+          <!-- Center: Integrated File Content Reader -->
+          <div class="reader-pane">
+            <div id="readerHeader" class="reader-header">
+              <div class="reader-file-meta">
+                <h2 id="readerFileName" class="reader-file-name">Select a document or node</h2>
+                <div id="readerFilePath" class="reader-file-path">Click any file on the left, or click "Read in File" from any Knowledge Graph node.</div>
+              </div>
+              <div class="reader-actions">
+                <span id="readerSourceBadge" class="source-badge hidden"></span>
+                <div class="segmented compact" id="readerModeSeg">
+                  <button class="seg-btn active" data-rmode="source">Source Lines</button>
+                  <button class="seg-btn" data-rmode="markdown">Rendered MD</button>
+                </div>
+                <button id="readerShowInGalaxyBtn" class="btn-secondary compact hidden">Show in Galaxy</button>
+                <a id="readerOpenRawBtn" class="btn-primary compact hidden" target="_blank" rel="noopener">Original File ↗</a>
+              </div>
+            </div>
+
+            <!-- Active Chunk / Highlight Banner -->
+            <div id="readerHighlightBanner" class="highlight-banner hidden">
+              <div id="readerHighlightInfo" class="highlight-info"></div>
+              <div class="highlight-actions">
+                <button id="readerPrevOccBtn" class="btn-secondary compact hidden">‹ Prev</button>
+                <button id="readerNextOccBtn" class="btn-secondary compact hidden">Next ›</button>
+                <button id="readerClearHighlightBtn" class="icon-btn" title="Clear highlight">✕</button>
+              </div>
+            </div>
+
+            <!-- Chunk Strip Navigator -->
+            <div id="readerChunkStrip" class="chunk-strip hidden"></div>
+
+            <!-- Content Viewport -->
+            <div id="readerViewport" class="reader-viewport">
+              <div class="empty-state">
+                <div class="empty-icon">◈</div>
+                <h3>Integrated File Content Reader</h3>
+                <p>Select an indexed document from the sidebar or click any node in the <strong>Galaxy</strong> view to jump directly to its exact file location and highlighted line span.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Entities & Relations inside Active Document -->
+          <aside class="explore-rightbar">
+            <div class="sidebar-header">
+              <span class="panel-title">Document Graph Context</span>
+              <span id="docEntityCount" class="muted-count">0</span>
+            </div>
+            <div class="rightbar-tabs">
+              <button class="subtab active" data-rtab="entities">Entities</button>
+              <button class="subtab" data-rtab="relations">Relations</button>
+              <button class="subtab" data-rtab="chunks">Chunks</button>
+            </div>
+            <div id="docContextList" class="doc-context-list"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 3: ARCHITECTURE & DIAGNOSTICS -->
+      <section id="view-architecture" class="view-panel">
+        <div id="architectureContent" class="arch-container">
+          <div class="empty-state">Loading Knowledge Graph topology…</div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: HYBRID / KG SEARCH -->
+      <section id="view-search" class="view-panel">
+        <div class="search-container">
+          <form id="searchForm" class="search-bar-card">
+            <input
+              id="searchQueryInput"
+              type="text"
+              class="search-main-input"
+              placeholder="Ask a question or search entities, metrics, topics across all documents…"
+            />
+            <select id="searchModeSelect" class="select-input search-mode-select">
+              <option value="lexical">Fast Local (FTS5 + KG)</option>
+              <option value="hybrid">Full Hybrid (sqlite-vec + FTS5 + KG)</option>
+            </select>
+            <label class="toggle-item compact">
+              <input type="checkbox" id="chkSynthesize" /> LLM Answer
+            </label>
+            <button type="submit" class="btn-primary">Search</button>
+          </form>
+
+          <div id="searchResultsArea" class="search-results-area">
+            <div class="empty-state">
+              <div class="empty-icon">⌕</div>
+              <h3>Knowledge Graph &amp; Document Search</h3>
+              <p>Run instant local FTS5 + KG queries or full <code>sqlite-vec</code> hybrid search. Every result links directly to its exact file line and highlights its entities in the Galaxy.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/lens.js"></script>
+</body>
+</html>

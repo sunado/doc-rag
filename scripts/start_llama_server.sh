@@ -8,10 +8,10 @@ set -euo pipefail
 #   4. Starts llama-server (foreground by default, or background with --background / BACKGROUND=1)
 #
 # Usage:
-#   ./scripts/start_llama_server.sh [cpu|cuda] [--background]
+#   ./scripts/start_llama_server.sh [cpu|cuda|vulkan] [--background]
 #
 # Environment overrides:
-#   HOST=127.0.0.1  PORT=9992  CTX_SIZE=8192
+#   HOST=127.0.0.1  PORT=9992  CTX_SIZE=8192  NGL=99(gpu)/0(cpu)
 #   MODEL_REPO=openbmb/MiniCPM5-2B-GGUF  MODEL_FILE=MiniCPM5-2B-Q4_K_M.gguf
 #   LLAMA_DIR=./.tools/llama.cpp  MODEL_DIR=./models  BACKGROUND=0
 
@@ -28,20 +28,20 @@ MODE="cpu"
 BACKGROUND="${BACKGROUND:-0}"
 for arg in "$@"; do
   case "$arg" in
-    cpu|cuda)
+    cpu|cuda|vulkan)
       MODE="$arg"
       ;;
     --background|-d)
       BACKGROUND=1
       ;;
     -h|--help)
-      echo "Usage: $0 [cpu|cuda] [--background]"
+      echo "Usage: $0 [cpu|cuda|vulkan] [--background]"
       echo "Defaults: MODE=cpu, HOST=127.0.0.1, PORT=9992"
       exit 0
       ;;
     *)
       echo "Unknown argument: $arg" >&2
-      echo "Usage: $0 [cpu|cuda] [--background]" >&2
+      echo "Usage: $0 [cpu|cuda|vulkan] [--background]" >&2
       exit 1
       ;;
   esac
@@ -79,30 +79,72 @@ is_server_running() {
   return 1
 }
 
+binary_matches_mode() {
+  local bin_path="$1"
+  local bin_dir
+  bin_dir="$(dirname "$bin_path")"
+  case "$MODE" in
+    vulkan)
+      compgen -G "$bin_dir/libggml-vulkan.so*" >/dev/null 2>&1 && return 0
+      return 1
+      ;;
+    cuda)
+      compgen -G "$bin_dir/libggml-cuda.so*" >/dev/null 2>&1 && return 0
+      return 1
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
 find_llama_server() {
-  if [ -x "$LLAMA_DIR/llama-server" ]; then
+  local mode_dir="$LLAMA_DIR/$MODE"
+  if [ -x "$mode_dir/llama-server" ] && binary_matches_mode "$mode_dir/llama-server"; then
+    echo "$mode_dir/llama-server"
+    return 0
+  fi
+  if [ -d "$mode_dir" ]; then
+    local found_mode
+    found_mode="$(find "$mode_dir" -maxdepth 3 -type f -name 'llama-server' 2>/dev/null | head -n 1 || true)"
+    if [ -n "$found_mode" ]; then
+      chmod +x "$found_mode"
+      if binary_matches_mode "$found_mode"; then
+        echo "$found_mode"
+        return 0
+      fi
+    fi
+  fi
+  if [ -x "$LLAMA_DIR/llama-server" ] && binary_matches_mode "$LLAMA_DIR/llama-server"; then
     echo "$LLAMA_DIR/llama-server"
     return 0
   fi
   if [ -d "$LLAMA_DIR" ]; then
-    local found
-    found="$(find "$LLAMA_DIR" -maxdepth 3 -type f -name 'llama-server' 2>/dev/null | head -n 1 || true)"
-    if [ -n "$found" ]; then
-      chmod +x "$found"
-      echo "$found"
-      return 0
-    fi
+    local candidate
+    while IFS= read -r candidate; do
+      [ -z "$candidate" ] && continue
+      chmod +x "$candidate"
+      if binary_matches_mode "$candidate"; then
+        echo "$candidate"
+        return 0
+      fi
+    done < <(find "$LLAMA_DIR" -maxdepth 4 -type f -name 'llama-server' 2>/dev/null || true)
   fi
   if command -v llama-server >/dev/null 2>&1; then
-    command -v llama-server
-    return 0
+    local sys_bin
+    sys_bin="$(command -v llama-server)"
+    if [ "$MODE" = "cpu" ] || binary_matches_mode "$sys_bin"; then
+      echo "$sys_bin"
+      return 0
+    fi
   fi
   return 1
 }
 
 download_llama_server() {
-  mkdir -p "$LLAMA_DIR"
-  echo "[start_llama_server] llama-server not found. Downloading latest llama.cpp release (${MODE}) into $LLAMA_DIR ..."
+  local target_dir="$LLAMA_DIR/$MODE"
+  mkdir -p "$target_dir"
+  echo "[start_llama_server] llama-server (${MODE}) not found. Downloading latest llama.cpp release (${MODE}) into $target_dir ..."
 
   local py_bin
   if [ -x "$PROJECT_ROOT/.venv/bin/python" ]; then
@@ -149,17 +191,21 @@ def pick_from_release(assets):
     ]
     if mode == "cuda":
         cuda_bins = [a for a in ubuntu_bins if "-cuda-" in a["name"].lower()]
-        if cuda_bins:
-            # Prefer CUDA 12.x if present (broadest driver compatibility), else newest
-            cuda_bins.sort(key=lambda a: (0 if "cuda-12" in a["name"].lower() else 1, a["name"]))
-            chosen = cuda_bins[0]
-            # Also locate matching cudart runtime archive if available
-            suffix = chosen["name"].split("bin-ubuntu-", 1)[1]
-            cudart = next(
-                (a for a in assets if a["name"].lower().startswith("cudart-") and a["name"].endswith(suffix)),
-                None,
-            )
-            return [chosen] + ([cudart] if cudart else [])
+        if not cuda_bins:
+            return []
+        # Prefer CUDA 12.x if present (broadest driver compatibility), else newest
+        cuda_bins.sort(key=lambda a: (0 if "cuda-12" in a["name"].lower() else 1, a["name"]))
+        chosen = cuda_bins[0]
+        # Also locate matching cudart runtime archive if available
+        suffix = chosen["name"].split("bin-ubuntu-", 1)[1]
+        cudart = next(
+            (a for a in assets if a["name"].lower().startswith("cudart-") and a["name"].endswith(suffix)),
+            None,
+        )
+        return [chosen] + ([cudart] if cudart else [])
+    if mode == "vulkan":
+        vulkan_bins = [a for a in ubuntu_bins if "-vulkan-" in a["name"].lower()]
+        return [vulkan_bins[0]] if vulkan_bins else []
     cpu_bins = [
         a for a in ubuntu_bins
         if not any(tag in a["name"].lower() for tag in accel_tags)
@@ -187,19 +233,19 @@ PYEOF
 
   while IFS=$'\t' read -r asset_name asset_url; do
     [ -z "$asset_name" ] && continue
-    local archive_path="$LLAMA_DIR/$asset_name"
+    local archive_path="$target_dir/$asset_name"
     echo "[start_llama_server] Downloading $asset_name ..."
     curl -fL --retry 3 -o "${archive_path}.part" "$asset_url"
     mv "${archive_path}.part" "$archive_path"
 
     echo "[start_llama_server] Extracting $asset_name ..."
     if [[ "$asset_name" == *.tar.gz ]]; then
-      tar -xzf "$archive_path" -C "$LLAMA_DIR"
+      tar -xzf "$archive_path" -C "$target_dir"
     elif [[ "$asset_name" == *.zip ]]; then
       if command -v unzip >/dev/null 2>&1; then
-        unzip -o -q "$archive_path" -d "$LLAMA_DIR"
+        unzip -o -q "$archive_path" -d "$target_dir"
       else
-        "$py_bin" -m zipfile -e "$archive_path" "$LLAMA_DIR"
+        "$py_bin" -m zipfile -e "$archive_path" "$target_dir"
       fi
     fi
     rm -f "$archive_path"
@@ -248,10 +294,10 @@ download_gguf_model
 MODEL_PATH="$MODEL_DIR/$MODEL_FILE"
 
 # 4. Start llama-server on port 9992 (default)
-if [ "$MODE" = "cuda" ]; then
-  NGL=99
+if [ "$MODE" = "cuda" ] || [ "$MODE" = "vulkan" ]; then
+  NGL="${NGL:-99}"
 else
-  NGL=0
+  NGL="${NGL:-0}"
 fi
 
 LLAMA_BIN_DIR="$(dirname "$LLAMA_BIN")"

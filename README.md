@@ -18,11 +18,12 @@ Cross-platform (**Windows & Linux**, **CPU-only or CUDA**) local-first CLI toolk
       ├── README.md            # Simple usage guide for this data folder
       └── LICENSE              # MIT License
   ```
-- **4 Core CLI Workflows**:
+- **5 Core CLI Workflows**:
   1. `doc_rag index <folder>` — Discover files → convert to sibling `.temp/` Markdown → LLM calls PaddleOCR tool on images → extract KG & embed → write sibling `.data/`.
   2. `doc_rag update <folder>` — Check SHA-256 hashes → re-convert & re-index changed/added files, prune deleted files, and sync `.data/hashes.json`.
   3. `doc_rag search "<query>" --target <folder>` (alias `hybrid-search`) — Vector (`sqlite-vec`) + FTS5 BM25 + KG traversal (RRF) → synthesized answer + **file location** + **exact position in file**.
   4. `doc_rag serve-mcp --target <folder>` — Start MCP server (`stdio`, `streamable-http`, or `sse`).
+  5. `doc_rag view [path]` — Launch **doc-rag Lens**, a local CBM-Lens-style web UI (`http://127.0.0.1:9749`) with interactive **Galaxy** & **Document Platforms** graph views, **Explore & File Content Reader** (jumping from any node/edge straight to exact file lines), **Architecture** diagnostics, and live **Search**.
 
 ---
 
@@ -58,13 +59,15 @@ Automatically downloads `llama-server` (into `.tools/llama.cpp/`), downloads `Mi
 **Linux:**
 ```bash
 ./scripts/start_llama_server.sh cpu              # CPU-only (-ngl 0)
+./scripts/start_llama_server.sh vulkan           # Vulkan GPU — AMD / Intel / NVIDIA (-ngl 99)
 ./scripts/start_llama_server.sh cuda             # CUDA GPU (-ngl 99)
-./scripts/start_llama_server.sh cuda --background
+./scripts/start_llama_server.sh vulkan --background
 ```
 
 **Windows (PowerShell):**
 ```powershell
 .\scripts\start_llama_server.ps1 -Mode cpu
+.\scripts\start_llama_server.ps1 -Mode vulkan
 .\scripts\start_llama_server.ps1 -Mode cuda
 ```
 
@@ -95,6 +98,11 @@ doc_rag status --target /path/to/my_docs
 # Start MCP server (stdio default, or streamable-http)
 doc_rag serve-mcp --target /path/to/my_docs
 doc_rag serve-mcp --target /path/to/my_docs --transport streamable-http --port 8765
+
+# Launch the interactive Knowledge Graph Lens web viewer (default http://127.0.0.1:9749)
+doc_rag view                          # uses ./.data/knowledge_graph.db
+doc_rag view /path/to/my_docs         # resolves sibling .data/knowledge_graph.db
+doc_rag view /path/to/.data --port 9749 --no-open
 ```
 
 ### MCP Client Configuration Example (`stdio`)

@@ -98,6 +98,12 @@ class MCPConfig(BaseModel):
     port: int = 8765
 
 
+class ViewerConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 9749
+    open_browser: bool = True
+
+
 class AppConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
@@ -107,6 +113,7 @@ class AppConfig(BaseModel):
     indexing: IndexingConfig = Field(default_factory=IndexingConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+    viewer: ViewerConfig = Field(default_factory=ViewerConfig)
 
     def resolve_paths(self, base_dir: Path | None = None) -> "AppConfig":
         root = (base_dir or Path.cwd()).resolve()

@@ -29,6 +29,7 @@ from doc_rag.llm import EmbeddingClient, ImageOCRAgent, LLMClient
 from doc_rag.mcp_server import run_mcp_server
 from doc_rag.ocr import PaddleOCRService
 from doc_rag.search import HybridSearchEngine
+from doc_rag.viewer import GraphDataService, run_viewer_server
 
 app = typer.Typer(
     name="doc-rag",
@@ -547,6 +548,125 @@ def cmd_serve_mcp(
     run_mcp_server(cfg)
 
 
+def resolve_view_db_path(
+    *,
+    path: Optional[Path] = None,
+    config: Optional[Path] = None,
+    target: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+    db: Optional[Path] = None,
+) -> tuple[AppConfig, Path]:
+    """Resolve the target `knowledge_graph.db` path for `doc_rag view`."""
+    resolved_target = target
+    resolved_data_dir = data_dir
+    resolved_db = db
+
+    if path is not None and resolved_db is None and resolved_data_dir is None and resolved_target is None:
+        candidate = path.expanduser().resolve()
+        if candidate.is_file() or candidate.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+            resolved_db = candidate
+        elif (candidate / "knowledge_graph.db").is_file():
+            resolved_data_dir = candidate
+        elif (candidate / ".data" / "knowledge_graph.db").is_file():
+            resolved_data_dir = candidate / ".data"
+        else:
+            resolved_target = candidate
+
+    cfg = _load_cfg(
+        config,
+        target_folder=resolved_target,
+        data_dir=resolved_data_dir,
+        db_path=resolved_db,
+    )
+    db_path = cfg.paths.db_path
+
+    # Convenience fallback if user runs `doc_rag view` from inside a `.data/` directory
+    if (
+        not db_path.is_file()
+        and path is None
+        and target is None
+        and data_dir is None
+        and db is None
+    ):
+        cwd_db = (Path.cwd() / "knowledge_graph.db").resolve()
+        if cwd_db.is_file():
+            db_path = cwd_db
+            cfg.paths.db_path = cwd_db
+            cfg.paths.data_dir = cwd_db.parent
+            cfg.paths.hash_file = cwd_db.parent / "hashes.json"
+
+    return cfg, db_path
+
+
+@app.command("view")
+def cmd_view(
+    path: Optional[Path] = typer.Argument(
+        None,
+        help="Optional path to target folder, `.data` directory, or `knowledge_graph.db` (defaults to ./.data/knowledge_graph.db).",
+    ),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    target: Optional[Path] = typer.Option(None, "--target", help="Target document folder (uses its sibling .data/)."),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to .data directory."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Direct path to SQLite knowledge_graph.db."),
+    host: Optional[str] = typer.Option(None, "--host", help="Web server bind host (default: 127.0.0.1)."),
+    port: Optional[int] = typer.Option(None, "--port", "-p", help="Web server port (default: 9749)."),
+    open_browser: Optional[bool] = typer.Option(
+        None,
+        "--open/--no-open",
+        help="Automatically open the Lens UI in your default browser.",
+    ),
+) -> None:
+    """Launch the doc-rag Lens web viewer to explore `.data/knowledge_graph.db` and linked file content."""
+    cfg, db_path = resolve_view_db_path(
+        path=path,
+        config=config,
+        target=target,
+        data_dir=data_dir,
+        db=db,
+    )
+
+    if not db_path.is_file():
+        console.print(
+            Panel(
+                f"[red]Knowledge Graph database not found:[/red]\n  {db_path}\n\n"
+                "Run [bold]doc_rag index <folder>[/bold] first, or pass a path:\n"
+                "  [cyan]doc_rag view /path/to/my_docs[/cyan]\n"
+                "  [cyan]doc_rag view /path/to/.data/knowledge_graph.db[/cyan]",
+                title="doc-rag Lens",
+                border_style="red",
+            )
+        )
+        raise typer.Exit(code=1)
+
+    bind_host = host or cfg.viewer.host
+    bind_port = port or cfg.viewer.port
+    should_open = cfg.viewer.open_browser if open_browser is None else open_browser
+    display_host = "127.0.0.1" if bind_host in ("0.0.0.0", "::") else bind_host
+    url = f"http://{display_host}:{bind_port}"
+
+    meta = GraphDataService(db_path=db_path, config=cfg).get_meta()
+    counts = meta["counts"]
+    console.print(
+        Panel(
+            f"[bold cyan]URL:[/bold cyan]      [link={url}]{url}[/link]\n"
+            f"[bold cyan]Database:[/bold cyan] {db_path}\n"
+            f"[bold cyan]Graph:[/bold cyan]    {counts['documents']} documents · {counts['chunks']} chunks · "
+            f"{counts['entities']} entities · {counts['relations']} relations\n"
+            f"[dim]Press Ctrl+C to stop the server.[/dim]",
+            title="doc-rag Lens — Knowledge Graph Viewer",
+            border_style="cyan",
+        )
+    )
+
+    run_viewer_server(
+        db_path=db_path,
+        config=cfg,
+        host=bind_host,
+        port=bind_port,
+        open_browser=should_open,
+    )
+
+
 @app.command("convert")
 def cmd_convert(
     folder: Path = typer.Argument(..., help="Folder or file to convert into sibling `.temp` Markdown."),
@@ -716,6 +836,11 @@ graph_hops = 1
 transport = "stdio"
 host = "127.0.0.1"
 port = 8765
+
+[viewer]
+host = "127.0.0.1"
+port = 9749
+open_browser = true
 """
     target.write_text(template, encoding="utf-8")
     console.print(f"[green]Created[/green] {target} (device={device})")

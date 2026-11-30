@@ -66,6 +66,9 @@ doc_rag status --data-dir "{data_dir.as_posix()}"
 # Start MCP server for AI clients (stdio or HTTP)
 doc_rag serve-mcp --data-dir "{data_dir.as_posix()}"
 doc_rag serve-mcp --data-dir "{data_dir.as_posix()}" --transport streamable-http --port 8765
+
+# Launch the interactive Knowledge Graph Lens web viewer (default http://127.0.0.1:9749)
+doc_rag view "{data_dir.as_posix()}"
 ```
 
 Or on Windows (`doc_rag.bat`):
@@ -74,6 +77,7 @@ Or on Windows (`doc_rag.bat`):
 doc_rag.bat search "Your question here" --data-dir "{data_dir}"
 doc_rag.bat update "{target_str}"
 doc_rag.bat serve-mcp --data-dir "{data_dir}"
+doc_rag.bat view "{data_dir}"
 ```
 """
 

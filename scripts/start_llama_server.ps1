@@ -8,9 +8,10 @@
 .EXAMPLE
   .\scripts\start_llama_server.ps1 -Mode cpu
   .\scripts\start_llama_server.ps1 -Mode cuda
+  .\scripts\start_llama_server.ps1 -Mode vulkan
 #>
 param(
-    [ValidateSet("cpu", "cuda")]
+    [ValidateSet("cpu", "cuda", "vulkan")]
     [string]$Mode = "cpu",
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 9992,
@@ -24,6 +25,7 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $ModelDir = Join-Path $ProjectRoot "models"
 $LlamaDir = Join-Path $ProjectRoot ".tools\llama.cpp"
+$ModeLlamaDir = Join-Path $LlamaDir $Mode
 $ModelPath = Join-Path $ModelDir $ModelFile
 
 function Test-LlamaRunning {
@@ -35,13 +37,28 @@ function Test-LlamaRunning {
     }
 }
 
+function Test-BackendMatchesMode([string]$BinPath) {
+    $binDir = Split-Path -Parent $BinPath
+    if ($Mode -eq "vulkan") {
+        return [bool](Get-ChildItem -Path $binDir -Filter "ggml-vulkan*.dll" -ErrorAction SilentlyContinue)
+    }
+    if ($Mode -eq "cuda") {
+        return [bool](Get-ChildItem -Path $binDir -Filter "ggml-cuda*.dll" -ErrorAction SilentlyContinue)
+    }
+    return $true
+}
+
 function Find-LlamaServer {
-    if (Test-Path $LlamaDir) {
-        $found = Get-ChildItem -Path $LlamaDir -Filter "llama-server.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($found) { return $found.FullName }
+    foreach ($searchDir in @($ModeLlamaDir, $LlamaDir)) {
+        if (Test-Path $searchDir) {
+            $candidates = Get-ChildItem -Path $searchDir -Filter "llama-server.exe" -Recurse -ErrorAction SilentlyContinue
+            foreach ($cand in $candidates) {
+                if (Test-BackendMatchesMode $cand.FullName) { return $cand.FullName }
+            }
+        }
     }
     $cmd = Get-Command llama-server.exe -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
+    if ($cmd -and ($Mode -eq "cpu" -or (Test-BackendMatchesMode $cmd.Source))) { return $cmd.Source }
     return $null
 }
 
@@ -52,8 +69,8 @@ if (Test-LlamaRunning) {
 
 $LlamaBin = Find-LlamaServer
 if (-not $LlamaBin) {
-    New-Item -ItemType Directory -Force -Path $LlamaDir | Out-Null
-    Write-Host "[start_llama_server] Downloading latest llama.cpp Windows release ($Mode) into $LlamaDir ..."
+    New-Item -ItemType Directory -Force -Path $ModeLlamaDir | Out-Null
+    Write-Host "[start_llama_server] Downloading latest llama.cpp Windows release ($Mode) into $ModeLlamaDir ..."
     $headers = @{ "User-Agent" = "doc-rag-installer"; "Accept" = "application/vnd.github+json" }
     $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10" -Headers $headers
     $chosen = $null
@@ -70,21 +87,22 @@ if (-not $LlamaBin) {
                 $suffix = ($chosen.name -split "bin-win-", 2)[1]
                 $cudart = $release.assets | Where-Object { $_.name -like "cudart-*" -and $_.name.EndsWith($suffix) } | Select-Object -First 1
             }
-        }
-        if (-not $chosen) {
+        } elseif ($Mode -eq "vulkan") {
+            $chosen = $winAssets | Where-Object { $_.name -match "-vulkan-" } | Select-Object -First 1
+        } else {
             $chosen = $winAssets | Where-Object { $_.name -match "-cpu-" } | Select-Object -First 1
         }
         if ($chosen) { break }
     }
     if (-not $chosen) {
-        throw "Could not locate a Windows x64 llama.cpp release asset."
+        throw "Could not locate a Windows x64 ($Mode) llama.cpp release asset."
     }
 
     foreach ($asset in @($chosen, $cudart) | Where-Object { $_ -ne $null }) {
-        $zipPath = Join-Path $LlamaDir $asset.name
+        $zipPath = Join-Path $ModeLlamaDir $asset.name
         Write-Host "[start_llama_server] Downloading $($asset.name) ..."
         Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
-        Expand-Archive -Path $zipPath -DestinationPath $LlamaDir -Force
+        Expand-Archive -Path $zipPath -DestinationPath $ModeLlamaDir -Force
         Remove-Item $zipPath -Force
     }
     $LlamaBin = Find-LlamaServer
@@ -104,7 +122,7 @@ if (-not (Test-Path $ModelPath)) {
     Move-Item -Path $partPath -Destination $ModelPath -Force
 }
 
-$Ngl = if ($Mode -eq "cuda") { 99 } else { 0 }
+$Ngl = if ($Mode -eq "cuda" -or $Mode -eq "vulkan") { 99 } else { 0 }
 $ArgsList = @(
     "-m", $ModelPath,
     "--host", $HostAddr,

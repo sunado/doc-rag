@@ -97,3 +97,9 @@ rrf_k = 60
 transport = "stdio"
 host = "127.0.0.1"
 port = 8765
+
+[viewer]
+# Local web UI (doc-rag Lens) launched via `doc_rag view`
+host = "127.0.0.1"
+port = 9749
+open_browser = true

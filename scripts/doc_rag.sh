@@ -30,7 +30,7 @@ for ca_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle
 done
 
 if [ -d "$LOCAL_LLAMA_DIR" ]; then
-  LLAMA_FOUND="$(find "$LOCAL_LLAMA_DIR" -maxdepth 3 -type f -name 'llama-server' 2>/dev/null | head -n 1 || true)"
+  LLAMA_FOUND="$(find "$LOCAL_LLAMA_DIR" -maxdepth 4 -type f -name 'llama-server' 2>/dev/null | head -n 1 || true)"
   if [ -n "$LLAMA_FOUND" ]; then
     LLAMA_BIN_DIR="$(dirname "$LLAMA_FOUND")"
     export PATH="${LLAMA_BIN_DIR}:${PATH}"

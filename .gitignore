@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+
+# doc-rag generated workspace state & local downloaded tools
+.temp/
+.data/
+.doc_rag/
+.tools/
+models/*.gguf
+*.log
+sample/
+# OS
+.DS_Store
+Thumbs.db

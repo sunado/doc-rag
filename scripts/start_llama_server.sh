@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Local-first llama.cpp server launcher for doc-rag:
+#   1. Checks if llama-server is already running on HOST:PORT (default 127.0.0.1:9092)
+#   2. Auto-downloads prebuilt llama-server into ./.tools/llama.cpp if not installed
+#   3. Auto-downloads MiniCPM5 4-bit GGUF into ./models if not present
+#   4. Starts llama-server (foreground by default, or background with --background / BACKGROUND=1)
+#
+# Usage:
+#   ./scripts/start_llama_server.sh [cpu|cuda] [--background]
+#
+# Environment overrides:
+#   HOST=127.0.0.1  PORT=9092  CTX_SIZE=8192
+#   MODEL_REPO=openbmb/MiniCPM5-2B-GGUF  MODEL_FILE=MiniCPM5-2B-Q4_K_M.gguf
+#   LLAMA_DIR=./.tools/llama.cpp  MODEL_DIR=./models  BACKGROUND=0
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [ -L "$SCRIPT_PATH" ]; do
+  SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+  SCRIPT_PATH="$(readlink "$SCRIPT_PATH")"
+  [[ "$SCRIPT_PATH" != /* ]] && SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_PATH"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+PROJECT_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
+
+MODE="cpu"
+BACKGROUND="${BACKGROUND:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    cpu|cuda)
+      MODE="$arg"
+      ;;
+    --background|-d)
+      BACKGROUND=1
+      ;;
+    -h|--help)
+      echo "Usage: $0 [cpu|cuda] [--background]"
+      echo "Defaults: MODE=cpu, HOST=127.0.0.1, PORT=9092"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      echo "Usage: $0 [cpu|cuda] [--background]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-9092}"
+CTX_SIZE="${CTX_SIZE:-8192}"
+MODEL_DIR="${MODEL_DIR:-$PROJECT_ROOT/models}"
+MODEL_REPO="${MODEL_REPO:-openbmb/MiniCPM5-2B-GGUF}"
+MODEL_FILE="${MODEL_FILE:-MiniCPM5-2B-Q4_K_M.gguf}"
+LLAMA_DIR="${LLAMA_DIR:-$PROJECT_ROOT/.tools/llama.cpp}"
+LOG_FILE="${LOG_FILE:-$PROJECT_ROOT/.tools/llama-server.log}"
+PID_FILE="${PID_FILE:-$PROJECT_ROOT/.tools/llama-server.pid}"
+
+is_server_running() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 2 "http://${HOST}:${PORT}/health" >/dev/null 2>&1 && return 0
+    curl -fsS --max-time 2 "http://${HOST}:${PORT}/v1/models" >/dev/null 2>&1 && return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c "import socket, sys; s = socket.socket(); s.settimeout(1.0); sys.exit(0 if s.connect_ex(('${HOST}', int('${PORT}'))) == 0 else 1)" >/dev/null 2>&1 && return 0
+  fi
+  return 1
+}
+
+find_llama_server() {
+  if [ -x "$LLAMA_DIR/llama-server" ]; then
+    echo "$LLAMA_DIR/llama-server"
+    return 0
+  fi
+  if [ -d "$LLAMA_DIR" ]; then
+    local found
+    found="$(find "$LLAMA_DIR" -maxdepth 3 -type f -name 'llama-server' 2>/dev/null | head -n 1 || true)"
+    if [ -n "$found" ]; then
+      chmod +x "$found"
+      echo "$found"
+      return 0
+    fi
+  fi
+  if command -v llama-server >/dev/null 2>&1; then
+    command -v llama-server
+    return 0
+  fi
+  return 1
+}
+
+download_llama_server() {
+  mkdir -p "$LLAMA_DIR"
+  echo "[start_llama_server] llama-server not found. Downloading latest llama.cpp release (${MODE}) into $LLAMA_DIR ..."
+
+  local py_bin
+  if [ -x "$PROJECT_ROOT/.venv/bin/python" ]; then
+    py_bin="$PROJECT_ROOT/.venv/bin/python"
+  elif command -v python3 >/dev/null 2>&1; then
+    py_bin="$(command -v python3)"
+  else
+    echo "Error: python3 is required to resolve the latest llama.cpp release asset." >&2
+    exit 1
+  fi
+
+  local asset_info
+  asset_info="$("$py_bin" - "$MODE" <<'PYEOF'
+import json, platform, re, sys, urllib.request
+
+mode = sys.argv[1].lower()
+machine = platform.machine().lower()
+arch = "arm64" if machine in ("aarch64", "arm64") else "x64"
+
+req = urllib.request.Request(
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
+    headers={"User-Agent": "doc-rag-installer", "Accept": "application/vnd.github+json"},
+)
+with urllib.request.urlopen(req, timeout=30) as resp:
+    release = json.loads(resp.read().decode("utf-8"))
+
+assets = release.get("assets", [])
+
+def pick_asset():
+    ubuntu_assets = [
+        a for a in assets
+        if "ubuntu" in a["name"].lower()
+        and arch in a["name"].lower()
+        and (a["name"].endswith(".tar.gz") or a["name"].endswith(".zip"))
+    ]
+    if mode == "cuda":
+        cuda_assets = [a for a in ubuntu_assets if "cuda" in a["name"].lower()]
+        if cuda_assets:
+            # Prefer highest CUDA version available (sorted descending by filename)
+            cuda_assets.sort(key=lambda a: a["name"], reverse=True)
+            return cuda_assets[0]
+    # CPU (or fallback if no CUDA Linux binary exists for arch)
+    cpu_assets = [
+        a for a in ubuntu_assets
+        if not any(tag in a["name"].lower() for tag in ("cuda", "vulkan", "rocm", "sycl", "opencl", "kompute"))
+    ]
+    if cpu_assets:
+        return cpu_assets[0]
+    return ubuntu_assets[0] if ubuntu_assets else None
+
+chosen = pick_asset()
+if not chosen:
+    sys.stderr.write(f"Could not find a Linux {arch} ({mode}) llama.cpp release asset.\n")
+    sys.exit(1)
+
+print(chosen["name"] + "\t" + chosen["browser_download_url"])
+PYEOF
+)"
+
+  local asset_name asset_url archive_path
+  asset_name="$(echo "$asset_info" | cut -f1)"
+  asset_url="$(echo "$asset_info" | cut -f2)"
+  archive_path="$LLAMA_DIR/$asset_name"
+
+  echo "[start_llama_server] Downloading $asset_name ..."
+  curl -fL --retry 3 -o "${archive_path}.part" "$asset_url"
+  mv "${archive_path}.part" "$archive_path"
+
+  echo "[start_llama_server] Extracting $asset_name ..."
+  if [[ "$asset_name" == *.tar.gz ]]; then
+    tar -xzf "$archive_path" -C "$LLAMA_DIR"
+  elif [[ "$asset_name" == *.zip ]]; then
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -o -q "$archive_path" -d "$LLAMA_DIR"
+    else
+      "$py_bin" -m zipfile -e "$archive_path" "$LLAMA_DIR"
+    fi
+  fi
+  rm -f "$archive_path"
+}
+
+download_gguf_model() {
+  mkdir -p "$MODEL_DIR"
+  local model_path="$MODEL_DIR/$MODEL_FILE"
+  if [ -f "$model_path" ]; then
+    return 0
+  fi
+
+  echo "[start_llama_server] Model not found at $model_path"
+  if command -v hf >/dev/null 2>&1; then
+    echo "[start_llama_server] Downloading $MODEL_REPO/$MODEL_FILE via hf..."
+    hf download "$MODEL_REPO" "$MODEL_FILE" --local-dir "$MODEL_DIR"
+  elif command -v huggingface-cli >/dev/null 2>&1; then
+    echo "[start_llama_server] Downloading $MODEL_REPO/$MODEL_FILE via huggingface-cli..."
+    huggingface-cli download "$MODEL_REPO" "$MODEL_FILE" --local-dir "$MODEL_DIR"
+  else
+    local hf_url="https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}"
+    echo "[start_llama_server] Downloading $hf_url via curl..."
+    curl -fL --retry 3 -C - -o "${model_path}.part" "$hf_url"
+    mv "${model_path}.part" "$model_path"
+  fi
+}
+
+# 1. Check if already running on HOST:PORT
+if is_server_running; then
+  echo "[start_llama_server] llama-server is already running on http://${HOST}:${PORT}"
+  exit 0
+fi
+
+# 2. Ensure llama-server binary exists (auto-download if missing)
+if ! LLAMA_BIN="$(find_llama_server)"; then
+  download_llama_server
+  LLAMA_BIN="$(find_llama_server)" || {
+    echo "Error: Failed to locate llama-server after download in $LLAMA_DIR" >&2
+    exit 1
+  }
+fi
+
+# 3. Ensure GGUF model exists (auto-download if missing)
+download_gguf_model
+MODEL_PATH="$MODEL_DIR/$MODEL_FILE"
+
+# 4. Start llama-server on port 9092 (default)
+if [ "$MODE" = "cuda" ]; then
+  NGL=99
+else
+  NGL=0
+fi
+
+LLAMA_BIN_DIR="$(dirname "$LLAMA_BIN")"
+export LD_LIBRARY_PATH="${LLAMA_BIN_DIR}:${LD_LIBRARY_PATH:-}"
+
+CMD=(
+  "$LLAMA_BIN"
+  -m "$MODEL_PATH"
+  --host "$HOST"
+  --port "$PORT"
+  -c "$CTX_SIZE"
+  -ngl "$NGL"
+  --min-p 0.0
+  --jinja
+  --embedding
+)
+
+if [ "$BACKGROUND" = "1" ]; then
+  mkdir -p "$(dirname "$LOG_FILE")"
+  echo "[start_llama_server] Starting llama-server in background ($MODE, -ngl $NGL) on http://${HOST}:${PORT} ..."
+  nohup "${CMD[@]}" >"$LOG_FILE" 2>&1 &
+  SERVER_PID=$!
+  echo "$SERVER_PID" >"$PID_FILE"
+
+  for _ in $(seq 1 60); do
+    if is_server_running; then
+      echo "[start_llama_server] Ready (PID $SERVER_PID) at http://${HOST}:${PORT} (logs: $LOG_FILE)"
+      exit 0
+    fi
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+      echo "Error: llama-server exited unexpectedly. Check log: $LOG_FILE" >&2
+      tail -n 30 "$LOG_FILE" >&2 || true
+      exit 1
+    fi
+    sleep 1
+  done
+  echo "Warning: llama-server (PID $SERVER_PID) is still warming up. Check log: $LOG_FILE"
+  exit 0
+else
+  echo "[start_llama_server] Starting llama-server ($MODE, -ngl $NGL) on http://${HOST}:${PORT} ..."
+  exec "${CMD[@]}"
+fi

@@ -1,0 +1,257 @@
+"""End-to-end tests for index, hash-based update (modify/add/delete), OCR tool calls, and CLI."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from docx import Document
+from openpyxl import Workbook
+from PIL import Image
+from typer.testing import CliRunner
+
+from doc_rag.cli import app
+from doc_rag.config import AppConfig
+from doc_rag.indexer import DocumentIndexer
+from doc_rag.kg import KnowledgeGraphStore
+from doc_rag.llm.client import ChatResponse, ToolCall
+
+
+class StubOCRService:
+    def parse_image_to_markdown(
+        self,
+        image_path: str | Path,
+        prefer_markdown_table: bool = True,
+    ) -> dict[str, Any]:
+        return {
+            "image_path": str(image_path),
+            "engine": "stub_paddleocr",
+            "has_table": True,
+            "markdown": "| Feature | Status |\n| --- | --- |\n| HybridSearch | Active |",
+        }
+
+
+class StubLLMClient:
+    def __init__(self) -> None:
+        self.ocr_tool_invocations = 0
+
+    def close(self) -> None:
+        pass
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> ChatResponse:
+        if tools:
+            has_tool_reply = any(m.get("role") == "tool" for m in messages)
+            if not has_tool_reply:
+                self.ocr_tool_invocations += 1
+                user_text = messages[-1]["content"]
+                path_line = [ln for ln in user_text.splitlines() if ln.startswith("Image path:")][0]
+                img_path = path_line.split("Image path:", 1)[1].strip()
+                return ChatResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id=f"tc_{self.ocr_tool_invocations}",
+                            name="ocr_parse_image",
+                            arguments={"image_path": img_path, "prefer_markdown_table": True},
+                        )
+                    ],
+                )
+            return ChatResponse(
+                content="| Feature | Status |\n| --- | --- |\n| HybridSearch | Active |",
+                tool_calls=[],
+            )
+        return ChatResponse(content="Stub answer citing [1].", tool_calls=[])
+
+
+def _create_sample_docs(folder: Path) -> tuple[Path, Path, Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    # 1. TXT
+    txt_file = folder / "readme.txt"
+    txt_file.write_text("Apollo Engine uses MiniCPM5 4-bit GGUF on llama.cpp.\n", encoding="utf-8")
+
+    # 2. XLSX
+    xlsx_file = folder / "budget.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Budget2026"
+    ws.append(["Team", "Allocation"])
+    ws.append(["Platform", "$450,000"])
+    wb.save(str(xlsx_file))
+
+    # 3. DOCX with embedded image
+    img_path = folder / "_tmp_embed.png"
+    Image.new("RGB", (64, 64), color=(200, 220, 240)).save(img_path)
+    docx_file = folder / "design.docx"
+    doc = Document()
+    doc.add_heading("Design Overview", level=1)
+    doc.add_paragraph("See table image below for rollout status.")
+    doc.add_picture(str(img_path))
+    doc.save(str(docx_file))
+    img_path.unlink()
+
+    return txt_file, xlsx_file, docx_file
+
+
+def test_index_and_hash_based_update_lifecycle(tmp_path: Path) -> None:
+    docs_dir = tmp_path / "docs"
+    txt_file, xlsx_file, docx_file = _create_sample_docs(docs_dir)
+
+    cfg = AppConfig()
+    cfg.paths.temp_dir = tmp_path / ".temp"
+    cfg.paths.db_path = tmp_path / ".doc_rag" / "kg.db"
+    cfg.embedding.provider = "hash"
+    cfg.embedding.dimension = 128
+    cfg.indexing.extract_kg_with_llm = False
+
+    stub_llm = StubLLMClient()
+    with DocumentIndexer(
+        config=cfg,
+        llm_client=stub_llm,  # type: ignore[arg-type]
+        ocr_service=StubOCRService(),  # type: ignore[arg-type]
+    ) as indexer:
+        # 1. Initial index
+        summary1 = indexer.index_folder(docs_dir)
+        assert summary1.total_discovered == 3
+        assert summary1.indexed == 3
+        assert summary1.failed == []
+        assert summary1.ocr_tool_calls == 1
+        assert stub_llm.ocr_tool_invocations == 1
+
+        # 2. Update with no changes -> all skipped via SHA-256 hash
+        summary2 = indexer.update_folder(docs_dir)
+        assert summary2.skipped == 3
+        assert summary2.updated == 0
+        assert summary2.indexed == 0
+        assert summary2.deleted == 0
+
+        # 3. Modify 1 file, add 1 file, delete 1 file
+        txt_file.write_text("Apollo Engine upgraded to CUDA mode with MiniCPM5.\n", encoding="utf-8")
+        new_md = docs_dir / "changelog.md"
+        new_md.write_text("# Changelog\n\nAdded MCP server endpoint.\n", encoding="utf-8")
+        xlsx_file.unlink()
+
+        summary3 = indexer.update_folder(docs_dir)
+        assert summary3.updated == 1
+        assert summary3.indexed == 1
+        assert summary3.skipped == 1
+        assert summary3.deleted == 1
+
+    with KnowledgeGraphStore(cfg.paths.db_path, embedding_dim=128) as store:
+        docs = store.list_documents()
+        names = {d["file_name"] for d in docs}
+        assert names == {"readme.txt", "design.docx", "changelog.md"}
+
+
+def test_cli_end_to_end_index_update_search_status_doctor(tmp_path: Path) -> None:
+    docs_dir = tmp_path / "folder"
+    docs_dir.mkdir()
+    (docs_dir / "guide.md").write_text(
+        "# Deployment Guide\n\nLine two explains sqlite-vec indexing.\nLine three explains CUDA acceleration.\n",
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "doc_rag.toml"
+    db_path = tmp_path / "kg.db"
+    temp_dir = tmp_path / ".temp"
+    cfg_path.write_text(
+        f"""
+[paths]
+temp_dir = "{temp_dir.as_posix()}"
+db_path = "{db_path.as_posix()}"
+
+[embedding]
+provider = "hash"
+dimension = 128
+
+[indexing]
+extract_kg_with_llm = false
+
+[ocr]
+enabled = false
+""",
+        encoding="utf-8",
+    )
+
+    runner = CliRunner()
+
+    res_doc = runner.invoke(app, ["doctor", "--config", str(cfg_path)])
+    assert res_doc.exit_code == 0
+    assert "sqlite-vec" in res_doc.stdout
+
+    res_idx = runner.invoke(app, ["index", str(docs_dir), "--config", str(cfg_path)])
+    assert res_idx.exit_code == 0
+    assert "Index Complete" in res_idx.stdout
+
+    res_upd = runner.invoke(app, ["update", str(docs_dir), "--config", str(cfg_path)])
+    assert res_upd.exit_code == 0
+    assert "Knowledge Graph Update Complete" in res_upd.stdout
+
+    res_search = runner.invoke(
+        app,
+        ["hybrid-search", "sqlite-vec indexing", "--config", str(cfg_path), "--no-llm", "--json"],
+    )
+    assert res_search.exit_code == 0
+    payload = json.loads(res_search.stdout)
+    assert payload["sources"]
+    top = payload["sources"][0]
+    assert top["file_name"] == "guide.md"
+    assert top["position"]["start_line"] >= 1
+    assert "Lines" in top["position"]["label"]
+
+    res_status = runner.invoke(app, ["status", "--config", str(cfg_path)])
+    assert res_status.exit_code == 0
+    assert "guide.md" in res_status.stdout
+
+
+def test_default_port_9092_and_sibling_temp_and_data_layout(tmp_path: Path, monkeypatch) -> None:
+    cfg = AppConfig()
+    assert cfg.llm.base_url == "http://127.0.0.1:9092/v1"
+    assert cfg.embedding.base_url == "http://127.0.0.1:9092/v1"
+
+    parent_dir = tmp_path / "workspace"
+    target_dir = parent_dir / "my_docs"
+    target_dir.mkdir(parents=True)
+    doc_file = target_dir / "handbook.md"
+    doc_file.write_text("# Handbook\n\nDefault llama-server runs on port 9092.\n", encoding="utf-8")
+
+    # Use local hash embedding via env var so test runs offline without touching sibling layout
+    monkeypatch.setenv("DOC_RAG_EMBEDDING_PROVIDER", "hash")
+    monkeypatch.chdir(tmp_path)
+
+    runner = CliRunner()
+    res_idx = runner.invoke(app, ["index", str(target_dir), "--no-ocr", "--no-llm-kg"])
+    assert res_idx.exit_code == 0, res_idx.stdout
+
+    sibling_temp = parent_dir / ".temp"
+    sibling_data = parent_dir / ".data"
+    assert sibling_temp.is_dir()
+    assert (sibling_temp / "markdown").is_dir()
+    assert sibling_data.is_dir()
+    assert (sibling_data / "knowledge_graph.db").is_file()
+    assert (sibling_data / "hashes.json").is_file()
+    assert (sibling_data / "README.md").is_file()
+    assert (sibling_data / "LICENSE").is_file()
+
+    hashes = json.loads((sibling_data / "hashes.json").read_text(encoding="utf-8"))
+    assert hashes["total_files"] == 1
+    assert str(doc_file.resolve()) in hashes["files"]
+    assert len(hashes["files"][str(doc_file.resolve())]["sha256"]) == 64
+
+    # Search using --target resolves sibling .data/knowledge_graph.db automatically
+    res_search = runner.invoke(
+        app,
+        ["search", "port 9092", "--target", str(target_dir), "--no-llm", "--json"],
+    )
+    assert res_search.exit_code == 0, res_search.stdout
+    payload = json.loads(res_search.stdout)
+    assert payload["sources"]
+    assert payload["sources"][0]["file_name"] == "handbook.md"
+

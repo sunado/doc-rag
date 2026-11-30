@@ -1,0 +1,61 @@
+"""Tests for PaddleOCR HTML table -> GFM Markdown table and bounding-box grid conversion."""
+
+from doc_rag.ocr.paddle_ocr import (
+    convert_html_tables_in_markdown,
+    html_table_to_markdown,
+    ocr_boxes_to_markdown,
+)
+
+
+def test_html_table_to_markdown_with_colspan_and_rowspan() -> None:
+    html = """
+    <table>
+      <thead>
+        <tr><th>Quarter</th><th colspan="2">Metrics</th></tr>
+      </thead>
+      <tbody>
+        <tr><td rowspan="2">Q1</td><td>Revenue</td><td>$120K</td></tr>
+        <tr><td>Margin</td><td>42%</td></tr>
+      </tbody>
+    </table>
+    """
+    md = html_table_to_markdown(html)
+    lines = md.splitlines()
+    assert lines[0] == "| Quarter | Metrics |  |"
+    assert lines[1] == "| --- | --- | --- |"
+    assert "| Q1 | Revenue | $120K |" in lines[2]
+    assert "|  | Margin | 42% |" in lines[3]
+
+
+def test_convert_html_tables_in_markdown() -> None:
+    raw = (
+        "# Financial Summary\n\n"
+        "<table><tr><th>Item</th><th>Value</th></tr>"
+        "<tr><td>Budget</td><td>500</td></tr></table>\n\n"
+        "Notes below."
+    )
+    out = convert_html_tables_in_markdown(raw)
+    assert "<table" not in out.lower()
+    assert "| Item | Value |" in out
+    assert "| Budget | 500 |" in out
+    assert "Notes below." in out
+
+
+def test_ocr_boxes_to_markdown_table_layout() -> None:
+    # 3 rows x 3 columns bounding boxes
+    detections = [
+        ([[10, 10], [80, 10], [80, 30], [10, 30]], "Product", 0.99),
+        ([[150, 10], [220, 10], [220, 30], [150, 30]], "Units", 0.99),
+        ([[300, 10], [380, 10], [380, 30], [300, 30]], "Price", 0.99),
+        ([[10, 50], [80, 50], [80, 70], [10, 70]], "Alpha", 0.98),
+        ([[150, 50], [220, 50], [220, 70], [150, 70]], "25", 0.98),
+        ([[300, 50], [380, 50], [380, 70], [300, 70]], "$10", 0.98),
+        ([[10, 90], [80, 90], [80, 110], [10, 110]], "Beta", 0.98),
+        ([[150, 90], [220, 90], [220, 110], [150, 110]], "40", 0.98),
+        ([[300, 90], [380, 90], [380, 110], [300, 110]], "$15", 0.98),
+    ]
+    md, has_table = ocr_boxes_to_markdown(detections, prefer_markdown_table=True)
+    assert has_table is True
+    assert "| Product | Units | Price |" in md
+    assert "| Alpha | 25 | $10 |" in md
+    assert "| Beta | 40 | $15 |" in md

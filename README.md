@@ -1,0 +1,111 @@
+# doc-rag
+
+Cross-platform (**Windows & Linux**, **CPU-only or CUDA**) local-first CLI toolkit for **Knowledge Graph RAG** over a document folder.
+
+## Features
+
+- **Local-First Setup**: Everything stays inside this folder (`.venv/`, `.tools/uv/`, `.tools/llama.cpp/`, `models/`). Run setup once, then add `doc_rag` to your `PATH` manually to call it from anywhere.
+- **Standard `llama.cpp` LLM Backend (Default Port `9092`)**: [scripts/start_llama_server.sh](scripts/start_llama_server.sh) (Linux) and [scripts/start_llama_server.ps1](scripts/start_llama_server.ps1) (Windows) automatically download `llama-server`, download **MiniCPM5 4-bit GGUF** (`openbmb/MiniCPM5-2B-GGUF` / `MiniCPM5-2B-Q4_K_M.gguf`), and start the server on port **`9092`** if it is not already running.
+- **PaddleOCR via LLM Tool Calls**: Extracts embedded images (and scanned PDF pages) to `.temp/assets/` and has the LLM invoke `ocr_parse_image` (PaddleOCR / PP-StructureV3) via OpenAI tool calls to parse images and tables into clean **GitHub-Flavored Markdown tables**.
+- **Sibling `.temp` and `.data` Output Layout**: When you run `doc_rag index <target_folder>` (or `update`), `doc_rag` creates `.temp/` and `.data/` at the **same level** as `<target_folder>`:
+  ```text
+  parent_dir/
+  ├── <target_folder>/         # Your doc, docx, pdf, xlsx, txt, md files
+  ├── .temp/                   # Converted Markdown + extracted image assets
+  └── .data/                   # Indexed results
+      ├── knowledge_graph.db   # SQLite + sqlite-vec Knowledge Graph & FTS5 DB
+      ├── hashes.json          # SHA-256 hash manifest for incremental updates
+      ├── README.md            # Simple usage guide for this data folder
+      └── LICENSE              # MIT License
+  ```
+- **4 Core CLI Workflows**:
+  1. `doc_rag index <folder>` — Discover files → convert to sibling `.temp/` Markdown → LLM calls PaddleOCR tool on images → extract KG & embed → write sibling `.data/`.
+  2. `doc_rag update <folder>` — Check SHA-256 hashes → re-convert & re-index changed/added files, prune deleted files, and sync `.data/hashes.json`.
+  3. `doc_rag search "<query>" --target <folder>` (alias `hybrid-search`) — Vector (`sqlite-vec`) + FTS5 BM25 + KG traversal (RRF) → synthesized answer + **file location** + **exact position in file**.
+  4. `doc_rag serve-mcp --target <folder>` — Start MCP server (`stdio`, `streamable-http`, or `sse`).
+
+---
+
+## Local Setup
+
+### Linux
+
+```bash
+# Install local uv, .venv dependencies, PaddleOCR, and pre-download PaddleOCR models
+./scripts/setup_rag.sh cpu    # or: ./scripts/setup_rag.sh cuda
+
+# Manually add doc_rag to your PATH (add this line to ~/.bashrc or ~/.zshrc)
+export PATH="/path/to/doc_rag:/path/to/doc_rag/scripts:$PATH"
+```
+
+### Windows (PowerShell / CMD)
+
+```powershell
+uv venv
+.\.venv\Scripts\Activate.ps1
+uv pip install -e ".[ocr-cpu]"
+```
+
+Add `C:\path\to\doc_rag` (or `C:\path\to\doc_rag\scripts`) to your Windows User `PATH` so you can invoke `doc_rag` / `doc_rag.bat` from anywhere.
+
+---
+
+## Start `llama-server` (Default Port `9092`)
+
+Automatically downloads `llama-server` (into `.tools/llama.cpp/`), downloads `MiniCPM5-2B-Q4_K_M.gguf` (into `models/`), and starts the server on `http://127.0.0.1:9092` if not already running:
+
+**Linux:**
+```bash
+./scripts/start_llama_server.sh cpu              # CPU-only (-ngl 0)
+./scripts/start_llama_server.sh cuda             # CUDA GPU (-ngl 99)
+./scripts/start_llama_server.sh cuda --background
+```
+
+**Windows (PowerShell):**
+```powershell
+.\scripts\start_llama_server.ps1 -Mode cpu
+.\scripts\start_llama_server.ps1 -Mode cuda
+```
+
+---
+
+## CLI Usage (`doc_rag` / `doc_rag.sh` / `doc_rag.bat`)
+
+```bash
+# Check environment (sqlite-vec, llama-server on port 9092, CUDA, PaddleOCR)
+doc_rag doctor
+
+# Index a document folder (creates sibling .temp/ and .data/ next to my_docs)
+doc_rag index /path/to/my_docs
+
+# Incrementally update KG after modifying/adding/deleting files
+doc_rag update /path/to/my_docs
+
+# Hybrid search (returns Answer + File Location + Position in File)
+doc_rag search "What was Q3 revenue?" --target /path/to/my_docs
+doc_rag hybrid-search "What was Q3 revenue?" --data-dir /path/to/.data --json
+
+# Show indexed files & KG stats
+doc_rag status --target /path/to/my_docs
+
+# Start MCP server (stdio default, or streamable-http)
+doc_rag serve-mcp --target /path/to/my_docs
+doc_rag serve-mcp --target /path/to/my_docs --transport streamable-http --port 8765
+```
+
+### MCP Client Configuration Example (`stdio`)
+
+```json
+{
+  "mcpServers": {
+    "doc-rag": {
+      "command": "doc_rag",
+      "args": ["serve-mcp", "--target", "/path/to/my_docs"]
+    }
+  }
+}
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

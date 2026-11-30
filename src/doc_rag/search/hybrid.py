@@ -1,0 +1,194 @@
+"""Hybrid Search Engine: Vector (sqlite-vec) + Lexical (FTS5) + Knowledge Graph RRF + Grounded Citations."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from doc_rag.config import SearchConfig
+from doc_rag.kg.store import KnowledgeGraphStore
+from doc_rag.llm.client import EmbeddingClient, LLMClient
+from doc_rag.models import HybridSearchResponse, SearchHit
+
+logger = logging.getLogger(__name__)
+
+_ANSWER_SYSTEM_PROMPT = (
+    "You are a precise document RAG assistant. Answer the user's question using ONLY the provided "
+    "source excerpts and Knowledge Graph facts. "
+    "Always cite supporting evidence using bracketed source numbers like [1], [2], and mention the "
+    "exact file name and position (page/sheet/section/lines) when relevant. "
+    "If the sources do not contain the answer, clearly state what is missing."
+)
+
+
+class HybridSearchEngine:
+    """Combines dense sqlite-vec retrieval, FTS5 BM25, and KG entity/relation traversal via RRF."""
+
+    def __init__(
+        self,
+        store: KnowledgeGraphStore,
+        embedding_client: EmbeddingClient,
+        llm_client: LLMClient | None = None,
+        config: SearchConfig | None = None,
+    ) -> None:
+        self.store = store
+        self.embedding_client = embedding_client
+        self.llm_client = llm_client
+        self.config = config or SearchConfig()
+
+    def retrieve(self, query: str, top_k: int | None = None) -> tuple[list[SearchHit], list[dict[str, Any]]]:
+        """Run hybrid retrieval (Vector + FTS5 + KG) without LLM answer synthesis."""
+        k = top_k or self.config.top_k
+        pool_k = max(k * 3, 20)
+        rrf_k = self.config.rrf_k
+
+        query_vec = self.embedding_client.embed_one(query)
+
+        # 1) Dense vector search via sqlite-vec
+        vec_results = self.store.search_vector_chunks(query_vec, top_k=pool_k)
+        vec_ranks = {cid: rank for rank, (cid, _dist) in enumerate(vec_results, start=1)}
+
+        # 2) Sparse lexical search via FTS5 BM25
+        fts_results = self.store.search_fts_chunks(query, top_k=pool_k)
+        fts_ranks = {cid: rank for rank, (cid, _score) in enumerate(fts_results, start=1)}
+
+        # 3) Knowledge Graph search: vector-similar entities + text-matched entities -> N-hop traversal
+        seed_entities: list[int] = []
+        seen_eids: set[int] = set()
+        for eid in self.store.search_entities_by_text(query, limit=8):
+            if eid not in seen_eids:
+                seen_eids.add(eid)
+                seed_entities.append(eid)
+        for eid, _dist in self.store.search_vector_entities(query_vec, top_k=8):
+            if eid not in seen_eids:
+                seen_eids.add(eid)
+                seed_entities.append(eid)
+
+        graph_data = self.store.expand_graph(seed_entities, hops=self.config.graph_hops)
+        graph_chunk_scores: dict[int, float] = graph_data["chunk_scores"]
+        graph_sorted = sorted(graph_chunk_scores.items(), key=lambda kv: kv[1], reverse=True)[:pool_k]
+        graph_ranks = {cid: rank for rank, (cid, _sc) in enumerate(graph_sorted, start=1)}
+        chunk_entity_names: dict[int, list[str]] = graph_data["chunk_entity_names"]
+
+        # 4) Weighted Reciprocal Rank Fusion (RRF)
+        candidate_ids = set(vec_ranks) | set(fts_ranks) | set(graph_ranks)
+        if not candidate_ids:
+            return [], graph_data["triples"]
+
+        fused_scores: dict[int, float] = {}
+        for cid in candidate_ids:
+            score = 0.0
+            if cid in vec_ranks:
+                score += self.config.vector_weight / (rrf_k + vec_ranks[cid])
+            if cid in fts_ranks:
+                score += self.config.fts_weight / (rrf_k + fts_ranks[cid])
+            if cid in graph_ranks:
+                score += self.config.graph_weight / (rrf_k + graph_ranks[cid])
+            fused_scores[cid] = score
+
+        top_ids = sorted(candidate_ids, key=lambda cid: fused_scores[cid], reverse=True)[:k]
+        chunk_rows = self.store.get_chunks_by_ids(top_ids)
+
+        hits: list[SearchHit] = []
+        for cid in top_ids:
+            row = chunk_rows.get(cid)
+            if not row:
+                continue
+            hits.append(
+                SearchHit(
+                    chunk_id=cid,
+                    doc_id=int(row["doc_id"]),
+                    file_path=str(row["file_path"]),
+                    file_name=str(row["file_name"]),
+                    page_or_sheet=str(row["page_or_sheet"]),
+                    section_title=str(row["section_title"]),
+                    start_line=int(row["start_line"]),
+                    end_line=int(row["end_line"]),
+                    char_start=int(row["char_start"]),
+                    char_end=int(row["char_end"]),
+                    position_label=str(row["position_label"]),
+                    content=str(row["content"]),
+                    score=fused_scores[cid],
+                    vector_rank=vec_ranks.get(cid),
+                    fts_rank=fts_ranks.get(cid),
+                    graph_rank=graph_ranks.get(cid),
+                    matched_entities=chunk_entity_names.get(cid, []),
+                )
+            )
+
+        return hits, graph_data["triples"]
+
+    def search(
+        self,
+        query: str,
+        top_k: int | None = None,
+        synthesize_answer: bool = True,
+    ) -> HybridSearchResponse:
+        """Run hybrid search and synthesize an answer with file location + position in file."""
+        hits, triples = self.retrieve(query, top_k=top_k)
+        if not hits:
+            return HybridSearchResponse(
+                query=query,
+                answer="No relevant indexed documents were found for your query.",
+                hits=[],
+                graph_context=[],
+            )
+
+        if not synthesize_answer or self.llm_client is None:
+            return HybridSearchResponse(
+                query=query,
+                answer=self._extractive_fallback_answer(hits),
+                hits=hits,
+                graph_context=triples,
+            )
+
+        context_blocks: list[str] = []
+        for idx, hit in enumerate(hits, start=1):
+            context_blocks.append(
+                f"[{idx}] File: {hit.file_path}\n"
+                f"Position: {hit.position_label}\n"
+                f"Content:\n{hit.content}\n"
+            )
+
+        kg_lines = [
+            f"- ({t['source']}) --[{t['relation']}]--> ({t['target']})"
+            + (f": {t['description']}" if t.get("description") else "")
+            for t in triples[:12]
+        ]
+
+        user_prompt = f"Question: {query}\n\n"
+        if kg_lines:
+            user_prompt += "Knowledge Graph Relations:\n" + "\n".join(kg_lines) + "\n\n"
+        user_prompt += "Retrieved Document Excerpts:\n\n" + "\n---\n".join(context_blocks)
+
+        try:
+            resp = self.llm_client.chat(
+                messages=[
+                    {"role": "system", "content": _ANSWER_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.1,
+            )
+            answer = (resp.content or "").strip()
+            if not answer:
+                answer = self._extractive_fallback_answer(hits)
+        except Exception as exc:
+            logger.warning("LLM answer synthesis unavailable (%s); returning extractive sources.", exc)
+            answer = self._extractive_fallback_answer(hits)
+
+        return HybridSearchResponse(
+            query=query,
+            answer=answer,
+            hits=hits,
+            graph_context=triples,
+        )
+
+    @staticmethod
+    def _extractive_fallback_answer(hits: list[SearchHit]) -> str:
+        top = hits[0]
+        snippet = " ".join(top.content.split())[:420]
+        return (
+            f"Top matching passage from `{top.file_name}` ({top.position_label}):\n\n"
+            f"{snippet}\n\n"
+            f"(LLM synthesis was skipped or llama-server is offline; see ranked sources below with exact file locations & positions.)"
+        )

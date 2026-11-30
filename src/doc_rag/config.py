@@ -1,0 +1,205 @@
+"""Configuration management for doc-rag (TOML + environment variables)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover - Python 3.10 fallback
+    import tomli as tomllib
+
+
+class PathsConfig(BaseModel):
+    temp_dir: Path = Field(default=Path(".temp"))
+    data_dir: Path = Field(default=Path(".data"))
+    db_path: Path = Field(default=Path(".data/knowledge_graph.db"))
+    hash_file: Path = Field(default=Path(".data/hashes.json"))
+
+
+class LLMConfig(BaseModel):
+    backend: Literal["llama-server", "llama-cpp-python"] = "llama-server"
+    base_url: str = "http://127.0.0.1:9092/v1"
+    api_key: str = "not-needed"
+    model: str = "MiniCPM5-2B-Q4_K_M"
+    model_path: str = "models/MiniCPM5-2B-Q4_K_M.gguf"
+    device: Literal["cpu", "cuda"] = "cpu"
+    n_gpu_layers: int = 0
+    context_size: int = 8192
+    temperature: float = 0.2
+    # MiniCPM5 recommends min_p=0.0 on llama.cpp to avoid repetition loops
+    min_p: float = 0.0
+    max_tokens: int = 2048
+    timeout_seconds: float = 120.0
+    auto_start_server: bool = False
+    llama_server_bin: str = "llama-server"
+
+    def effective_gpu_layers(self) -> int:
+        if self.device == "cuda":
+            return self.n_gpu_layers if self.n_gpu_layers != 0 else 99
+        return 0
+
+
+class EmbeddingConfig(BaseModel):
+    provider: Literal["llama-server", "fastembed", "hash"] = "llama-server"
+    base_url: str = "http://127.0.0.1:9092/v1"
+    api_key: str = "not-needed"
+    model: str = "MiniCPM5-2B-Q4_K_M"
+    fastembed_model: str = "BAAI/bge-small-en-v1.5"
+    dimension: int = 768
+    fallback_to_hash: bool = True
+
+
+class OCRConfig(BaseModel):
+    enabled: bool = True
+    device: Literal["cpu", "cuda"] = "cpu"
+    lang: str = "en"
+    use_structure_v3: bool = True
+    use_llm_tool_calling: bool = True
+    auto_fallback_unparsed: bool = True
+
+
+class ConverterConfig(BaseModel):
+    backend: Literal["builtin", "markitdown"] = "builtin"
+    extensions: list[str] = Field(
+        default_factory=lambda: [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".txt", ".md"]
+    )
+    render_scanned_pdf_pages: bool = True
+    pdf_render_dpi: int = 200
+    scanned_page_min_chars: int = 40
+
+
+class IndexingConfig(BaseModel):
+    chunk_size: int = 1000
+    chunk_overlap: int = 150
+    extract_kg_with_llm: bool = True
+    max_entities_per_chunk: int = 12
+
+
+class SearchConfig(BaseModel):
+    top_k: int = 8
+    vector_weight: float = 0.50
+    fts_weight: float = 0.25
+    graph_weight: float = 0.25
+    graph_hops: int = 1
+    rrf_k: int = 60
+
+
+class MCPConfig(BaseModel):
+    transport: Literal["stdio", "streamable-http", "sse"] = "stdio"
+    host: str = "127.0.0.1"
+    port: int = 8765
+
+
+class AppConfig(BaseModel):
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
+    ocr: OCRConfig = Field(default_factory=OCRConfig)
+    converter: ConverterConfig = Field(default_factory=ConverterConfig)
+    indexing: IndexingConfig = Field(default_factory=IndexingConfig)
+    search: SearchConfig = Field(default_factory=SearchConfig)
+    mcp: MCPConfig = Field(default_factory=MCPConfig)
+
+    def resolve_paths(self, base_dir: Path | None = None) -> "AppConfig":
+        root = (base_dir or Path.cwd()).resolve()
+        if not self.paths.temp_dir.is_absolute():
+            self.paths.temp_dir = (root / self.paths.temp_dir).resolve()
+        if not self.paths.data_dir.is_absolute():
+            self.paths.data_dir = (root / self.paths.data_dir).resolve()
+        if not self.paths.db_path.is_absolute():
+            self.paths.db_path = (root / self.paths.db_path).resolve()
+        if not self.paths.hash_file.is_absolute():
+            self.paths.hash_file = (root / self.paths.hash_file).resolve()
+        return self
+
+    def apply_target_sibling_layout(
+        self,
+        target_folder: Path,
+        *,
+        temp_dir_override: Path | None = None,
+        data_dir_override: Path | None = None,
+        db_path_override: Path | None = None,
+    ) -> "AppConfig":
+        """Place `.temp` and `.data` at the same level (sibling) as `target_folder`."""
+        resolved_target = target_folder.expanduser().resolve()
+        sibling_root = (
+            resolved_target.parent
+            if resolved_target.parent != resolved_target
+            else resolved_target
+        )
+        self.paths.temp_dir = (
+            temp_dir_override.expanduser().resolve()
+            if temp_dir_override is not None
+            else (sibling_root / ".temp").resolve()
+        )
+        self.paths.data_dir = (
+            data_dir_override.expanduser().resolve()
+            if data_dir_override is not None
+            else (sibling_root / ".data").resolve()
+        )
+        self.paths.db_path = (
+            db_path_override.expanduser().resolve()
+            if db_path_override is not None
+            else (self.paths.data_dir / "knowledge_graph.db").resolve()
+        )
+        self.paths.hash_file = (self.paths.data_dir / "hashes.json").resolve()
+        return self
+
+
+def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
+    """Allow lightweight environment overrides for CI, Windows, and Linux scripts."""
+    mapping = {
+        "DOC_RAG_TEMP_DIR": ("paths", "temp_dir"),
+        "DOC_RAG_DATA_DIR": ("paths", "data_dir"),
+        "DOC_RAG_DB_PATH": ("paths", "db_path"),
+        "DOC_RAG_HASH_FILE": ("paths", "hash_file"),
+        "DOC_RAG_LLM_BACKEND": ("llm", "backend"),
+        "DOC_RAG_LLM_BASE_URL": ("llm", "base_url"),
+        "DOC_RAG_LLM_MODEL": ("llm", "model"),
+        "DOC_RAG_LLM_MODEL_PATH": ("llm", "model_path"),
+        "DOC_RAG_DEVICE": ("llm", "device"),
+        "DOC_RAG_EMBEDDING_PROVIDER": ("embedding", "provider"),
+        "DOC_RAG_EMBEDDING_BASE_URL": ("embedding", "base_url"),
+        "DOC_RAG_EMBEDDING_MODEL": ("embedding", "model"),
+        "DOC_RAG_OCR_DEVICE": ("ocr", "device"),
+        "DOC_RAG_OCR_LANG": ("ocr", "lang"),
+    }
+    for env_key, (section, field_name) in mapping.items():
+        val = os.environ.get(env_key)
+        if val is not None and val != "":
+            data.setdefault(section, {})[field_name] = val
+    if "DOC_RAG_DEVICE" in os.environ and "DOC_RAG_OCR_DEVICE" not in os.environ:
+        dev = os.environ["DOC_RAG_DEVICE"].strip().lower()
+        if dev in ("cpu", "cuda"):
+            data.setdefault("ocr", {})["device"] = dev
+    return data
+
+
+def load_config(config_path: Path | None = None, base_dir: Path | None = None) -> AppConfig:
+    """Load config from TOML file (defaults to ./doc_rag.toml if present) + env vars."""
+    data: dict[str, Any] = {}
+    chosen: Path | None = None
+
+    if config_path is not None:
+        chosen = config_path.expanduser().resolve()
+        if not chosen.exists():
+            raise FileNotFoundError(f"Config file not found: {chosen}")
+    else:
+        default_candidate = (base_dir or Path.cwd()) / "doc_rag.toml"
+        if default_candidate.exists():
+            chosen = default_candidate
+
+    if chosen is not None:
+        with chosen.open("rb") as f:
+            data = tomllib.load(f)
+
+    data = _apply_env_overrides(data)
+    cfg = AppConfig.model_validate(data)
+    cfg.resolve_paths(base_dir=chosen.parent if chosen else base_dir)
+    return cfg

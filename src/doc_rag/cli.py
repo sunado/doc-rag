@@ -1,0 +1,553 @@
+"""Typer + Rich CLI for doc-rag (Windows & Linux)."""
+
+from __future__ import annotations
+
+import json
+import platform
+import shutil
+import sqlite3
+from pathlib import Path
+from typing import Literal, Optional
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from doc_rag import __version__
+from doc_rag.config import AppConfig, load_config
+from doc_rag.converters import convert_single_document, discover_documents
+from doc_rag.indexer import DocumentIndexer
+from doc_rag.kg import KnowledgeGraphStore
+from doc_rag.llm import EmbeddingClient, ImageOCRAgent, LLMClient
+from doc_rag.mcp_server import run_mcp_server
+from doc_rag.ocr import PaddleOCRService
+from doc_rag.search import HybridSearchEngine
+
+app = typer.Typer(
+    name="doc-rag",
+    help="Cross-platform Knowledge Graph RAG CLI (llama.cpp MiniCPM5 + PaddleOCR tool calls + sqlite-vec + MCP).",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _load_cfg(
+    config_file: Optional[Path],
+    target_folder: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+    temp_dir: Optional[Path] = None,
+    device: Optional[str] = None,
+) -> AppConfig:
+    cfg = load_config(config_path=config_file)
+
+    # When operating on a target folder, place `.temp` and `.data` at the same level
+    # (sibling) as `target_folder`, unless explicitly overridden via CLI flags or absolute config paths.
+    if target_folder is not None:
+        use_sibling = config_file is None
+        if not use_sibling:
+            # If user passed a config file that left default relative paths (or omitted [paths]),
+            # still follow sibling layout unless custom absolute paths were specified in config.
+            raw_text = config_file.read_text(encoding="utf-8") if config_file.exists() else ""
+            has_custom_paths = "[paths]" in raw_text
+            use_sibling = not has_custom_paths
+
+        if use_sibling:
+            cfg.apply_target_sibling_layout(
+                target_folder=target_folder,
+                temp_dir_override=temp_dir,
+                data_dir_override=data_dir,
+                db_path_override=db_path,
+            )
+        else:
+            if temp_dir is not None:
+                cfg.paths.temp_dir = temp_dir.expanduser().resolve()
+            if data_dir is not None:
+                cfg.paths.data_dir = data_dir.expanduser().resolve()
+                cfg.paths.db_path = (cfg.paths.data_dir / "knowledge_graph.db").resolve()
+                cfg.paths.hash_file = (cfg.paths.data_dir / "hashes.json").resolve()
+            if db_path is not None:
+                cfg.paths.db_path = db_path.expanduser().resolve()
+                cfg.paths.data_dir = cfg.paths.db_path.parent
+                cfg.paths.hash_file = (cfg.paths.data_dir / "hashes.json").resolve()
+    else:
+        if temp_dir is not None:
+            cfg.paths.temp_dir = temp_dir.expanduser().resolve()
+        if data_dir is not None:
+            cfg.paths.data_dir = data_dir.expanduser().resolve()
+            cfg.paths.db_path = (cfg.paths.data_dir / "knowledge_graph.db").resolve()
+            cfg.paths.hash_file = (cfg.paths.data_dir / "hashes.json").resolve()
+        if db_path is not None:
+            cfg.paths.db_path = db_path.expanduser().resolve()
+            cfg.paths.data_dir = cfg.paths.db_path.parent
+            cfg.paths.hash_file = (cfg.paths.data_dir / "hashes.json").resolve()
+
+    if device is not None:
+        dev = device.strip().lower()
+        if dev not in ("cpu", "cuda"):
+            raise typer.BadParameter("device must be 'cpu' or 'cuda'")
+        cfg.llm.device = dev  # type: ignore[assignment]
+        cfg.llm.n_gpu_layers = 99 if dev == "cuda" else 0
+        cfg.ocr.device = dev  # type: ignore[assignment]
+    return cfg
+
+
+def _print_summary(title: str, summary: object) -> None:
+    from doc_rag.models import IndexSummary
+
+    assert isinstance(summary, IndexSummary)
+    table = Table(title=title, show_header=False)
+    table.add_column("Metric", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Folder", summary.folder)
+    table.add_row("Discovered files", str(summary.total_discovered))
+    table.add_row("Newly indexed", str(summary.indexed))
+    table.add_row("Updated (hash changed)", str(summary.updated))
+    table.add_row("Skipped (unchanged)", str(summary.skipped))
+    table.add_row("Deleted (pruned)", str(summary.deleted))
+    table.add_row("Chunks written", str(summary.total_chunks))
+    table.add_row("Entities extracted", str(summary.total_entities))
+    table.add_row("Relations extracted", str(summary.total_relations))
+    table.add_row("OCR via LLM tool calls", str(summary.ocr_tool_calls))
+    table.add_row("OCR fallbacks", str(summary.ocr_fallbacks))
+    table.add_row("Failures", str(len(summary.failed)))
+    console.print(table)
+    for fail in summary.failed:
+        console.print(f"[red]FAILED[/red] {fail['file']}: {fail['error']}")
+
+
+@app.command("index")
+def cmd_index(
+    folder: Path = typer.Argument(..., help="Folder (or file) containing doc/docx/pdf/xlsx/txt/md files."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Override sibling .data output directory."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Override SQLite sqlite-vec DB path."),
+    temp_dir: Optional[Path] = typer.Option(None, "--temp-dir", help="Override sibling .temp markdown folder."),
+    device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
+    force: bool = typer.Option(False, "--force", "-f", help="Force re-converting and re-indexing all files."),
+    no_ocr: bool = typer.Option(False, "--no-ocr", help="Skip PaddleOCR image parsing."),
+    no_llm_kg: bool = typer.Option(False, "--no-llm-kg", help="Use fast local heuristic KG extraction instead of LLM."),
+) -> None:
+    """Index a document folder: creates sibling `.temp` & `.data` (SQLite DB, hashes.json, README, LICENSE)."""
+    cfg = _load_cfg(config, target_folder=folder, data_dir=data_dir, db_path=db, temp_dir=temp_dir, device=device)
+    if no_ocr:
+        cfg.ocr.enabled = False
+    if no_llm_kg:
+        cfg.indexing.extract_kg_with_llm = False
+
+    with DocumentIndexer(cfg) as indexer:
+        summary = indexer.index_folder(
+            folder=folder,
+            force=force,
+            on_progress=lambda msg: console.print(f"[dim]>[/dim] {msg}"),
+        )
+    _print_summary("Index Complete", summary)
+    console.print(f"[dim]Temp markdown:[/dim] {cfg.paths.temp_dir}")
+    console.print(f"[dim]Data output:  [/dim] {cfg.paths.data_dir}")
+
+
+@app.command("update")
+def cmd_update(
+    folder: Path = typer.Argument(..., help="Document folder to check for file-hash changes."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Override sibling .data output directory."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Override SQLite sqlite-vec DB path."),
+    temp_dir: Optional[Path] = typer.Option(None, "--temp-dir", help="Override sibling .temp markdown folder."),
+    device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
+    keep_deleted: bool = typer.Option(False, "--keep-deleted", help="Do not prune deleted files from KG."),
+    no_ocr: bool = typer.Option(False, "--no-ocr", help="Skip PaddleOCR image parsing."),
+    no_llm_kg: bool = typer.Option(False, "--no-llm-kg", help="Use fast heuristic KG extraction."),
+) -> None:
+    """Update KG incrementally: check SHA-256 hashes -> re-convert & re-index changed files -> prune deleted."""
+    cfg = _load_cfg(config, target_folder=folder, data_dir=data_dir, db_path=db, temp_dir=temp_dir, device=device)
+    if no_ocr:
+        cfg.ocr.enabled = False
+    if no_llm_kg:
+        cfg.indexing.extract_kg_with_llm = False
+
+    with DocumentIndexer(cfg) as indexer:
+        summary = indexer.update_folder(
+            folder=folder,
+            prune_deleted=not keep_deleted,
+            on_progress=lambda msg: console.print(f"[dim]>[/dim] {msg}"),
+        )
+    _print_summary("Knowledge Graph Update Complete", summary)
+    console.print(f"[dim]Temp markdown:[/dim] {cfg.paths.temp_dir}")
+    console.print(f"[dim]Data output:  [/dim] {cfg.paths.data_dir}")
+
+
+def _run_search(
+    query: str,
+    config: Optional[Path],
+    target: Optional[Path],
+    data_dir: Optional[Path],
+    db: Optional[Path],
+    device: Optional[str],
+    top_k: int,
+    no_llm: bool,
+    as_json: bool,
+) -> None:
+    cfg = _load_cfg(config, target_folder=target, data_dir=data_dir, db_path=db, device=device)
+    with KnowledgeGraphStore(cfg.paths.db_path, embedding_dim=cfg.embedding.dimension) as store:
+        cfg.embedding.dimension = store.embedding_dim
+        emb = EmbeddingClient(cfg.embedding)
+        llm = None if no_llm else LLMClient(cfg.llm)
+        try:
+            engine = HybridSearchEngine(
+                store=store,
+                embedding_client=emb,
+                llm_client=llm,
+                config=cfg.search,
+            )
+            result = engine.search(
+                query=query,
+                top_k=top_k,
+                synthesize_answer=not no_llm,
+            )
+        finally:
+            emb.close()
+            if llm is not None:
+                llm.close()
+
+    if as_json:
+        console.print_json(json.dumps(result.to_dict(), ensure_ascii=False))
+        return
+
+    console.print(Panel(result.answer, title="Answer", border_style="green"))
+
+    if result.hits:
+        tbl = Table(title="Sources (File Location & Position in File)", show_lines=True)
+        tbl.add_column("#", style="bold", width=3)
+        tbl.add_column("File Location", style="cyan", overflow="fold")
+        tbl.add_column("Position in File", style="magenta", overflow="fold")
+        tbl.add_column("Signals", style="yellow")
+        tbl.add_column("Excerpt", overflow="fold")
+
+        for idx, hit in enumerate(result.hits, start=1):
+            sig_parts = []
+            if hit.vector_rank is not None:
+                sig_parts.append(f"vec#{hit.vector_rank}")
+            if hit.fts_rank is not None:
+                sig_parts.append(f"fts#{hit.fts_rank}")
+            if hit.graph_rank is not None:
+                sig_parts.append(f"kg#{hit.graph_rank}")
+            snippet = " ".join(hit.content.split())
+            if len(snippet) > 180:
+                snippet = snippet[:177] + "..."
+            tbl.add_row(
+                str(idx),
+                hit.file_path,
+                hit.position_label,
+                ", ".join(sig_parts),
+                snippet,
+            )
+        console.print(tbl)
+
+    if result.graph_context:
+        kg_lines = [
+            f"• [bold]{t['source']}[/bold] --[{t['relation']}]--> [bold]{t['target']}[/bold]"
+            for t in result.graph_context[:10]
+        ]
+        console.print(Panel("\n".join(kg_lines), title="Knowledge Graph Context", border_style="blue"))
+
+
+@app.command("search")
+def cmd_search(
+    query: str = typer.Argument(..., help="Question or search query."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    target: Optional[Path] = typer.Option(None, "--target", help="Target document folder (uses its sibling .data/)."),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to .data directory."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Override SQLite sqlite-vec DB path."),
+    device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
+    top_k: int = typer.Option(8, "--top-k", "-k", help="Number of ranked chunks to return."),
+    no_llm: bool = typer.Option(False, "--no-llm", help="Skip LLM synthesis and return ranked evidence only."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON output."),
+) -> None:
+    """Hybrid search (sqlite-vec + FTS5 + KG): returns Answer + File Location + Position in File."""
+    _run_search(query, config, target, data_dir, db, device, top_k, no_llm, as_json)
+
+
+@app.command("hybrid-search")
+def cmd_hybrid_search(
+    query: str = typer.Argument(..., help="Question or search query."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    target: Optional[Path] = typer.Option(None, "--target", help="Target document folder (uses its sibling .data/)."),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to .data directory."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Override SQLite sqlite-vec DB path."),
+    device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
+    top_k: int = typer.Option(8, "--top-k", "-k", help="Number of ranked chunks to return."),
+    no_llm: bool = typer.Option(False, "--no-llm", help="Skip LLM synthesis and return ranked evidence only."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON output."),
+) -> None:
+    """Alias for `search`: Hybrid search returning Answer + File Location + Position in File."""
+    _run_search(query, config, target, data_dir, db, device, top_k, no_llm, as_json)
+
+
+@app.command("serve-mcp")
+def cmd_serve_mcp(
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    target: Optional[Path] = typer.Option(None, "--target", help="Target document folder (uses its sibling .data/)."),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to .data directory."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Override SQLite sqlite-vec DB path."),
+    transport: Optional[Literal["stdio", "streamable-http", "sse"]] = typer.Option(
+        None,
+        "--transport",
+        "-t",
+        help="MCP transport: stdio (default), streamable-http, or sse.",
+    ),
+    host: Optional[str] = typer.Option(None, "--host", help="HTTP bind host (for streamable-http/sse)."),
+    port: Optional[int] = typer.Option(None, "--port", help="HTTP port (for streamable-http/sse)."),
+) -> None:
+    """Start the MCP service to query the Knowledge Graph and Hybrid Search."""
+    cfg = _load_cfg(config, target_folder=target, data_dir=data_dir, db_path=db)
+    if transport is not None:
+        cfg.mcp.transport = transport
+    if host is not None:
+        cfg.mcp.host = host
+    if port is not None:
+        cfg.mcp.port = port
+
+    if cfg.mcp.transport != "stdio":
+        console.print(
+            f"[green]Starting doc-rag MCP server[/green] ({cfg.mcp.transport}) "
+            f"on http://{cfg.mcp.host}:{cfg.mcp.port} using DB {cfg.paths.db_path}"
+        )
+    run_mcp_server(cfg)
+
+
+@app.command("convert")
+def cmd_convert(
+    folder: Path = typer.Argument(..., help="Folder or file to convert into sibling `.temp` Markdown."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    temp_dir: Optional[Path] = typer.Option(None, "--temp-dir", help="Override sibling .temp directory."),
+    device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
+    with_ocr: bool = typer.Option(True, "--ocr/--no-ocr", help="Run LLM tool-call PaddleOCR on extracted images."),
+) -> None:
+    """Support tool: convert doc/docx/pdf/xlsx/txt/md files into sibling `.temp/` Markdown before indexing."""
+    cfg = _load_cfg(config, target_folder=folder, temp_dir=temp_dir, device=device)
+    cfg.ocr.enabled = with_ocr
+    root = folder.expanduser().resolve()
+    files = discover_documents(root, cfg.converter.extensions)
+
+    llm = LLMClient(cfg.llm)
+    ocr_agent = ImageOCRAgent(llm, PaddleOCRService(cfg.ocr), cfg.ocr) if with_ocr else None
+    try:
+        for fpath in files:
+            conv = convert_single_document(
+                source_path=fpath,
+                config=cfg,
+                root_folder=root if root.is_dir() else root.parent,
+                ocr_agent=ocr_agent,
+                run_ocr=with_ocr,
+                on_status=lambda m: console.print(f"  [dim]{m}[/dim]"),
+            )
+            console.print(
+                f"[green]Converted[/green] {fpath.name} -> {conv.temp_md_path} "
+                f"(images={len(conv.images)}, ocr_tool_calls={conv.ocr_tool_calls_used})"
+            )
+    finally:
+        llm.close()
+
+
+@app.command("ocr")
+def cmd_ocr(
+    image: Path = typer.Argument(..., help="Image file to parse with PaddleOCR into Markdown / Markdown table."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Optional path to write Markdown output."),
+) -> None:
+    """Run PaddleOCR directly on an image and output Markdown (with Markdown tables)."""
+    cfg = _load_cfg(config, device=device)
+    service = PaddleOCRService(cfg.ocr)
+    result = service.parse_image_to_markdown(image, prefer_markdown_table=True)
+    md = result["markdown"]
+    if output is not None:
+        output.write_text(md, encoding="utf-8")
+        console.print(f"[green]Saved OCR Markdown[/green] -> {output}")
+    else:
+        console.print(md)
+
+
+@app.command("status")
+def cmd_status(
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    target: Optional[Path] = typer.Option(None, "--target", help="Target document folder (uses its sibling .data/)."),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to .data directory."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Override SQLite sqlite-vec DB path."),
+) -> None:
+    """Display Knowledge Graph statistics and indexed documents."""
+    cfg = _load_cfg(config, target_folder=target, data_dir=data_dir, db_path=db)
+    with KnowledgeGraphStore(cfg.paths.db_path, embedding_dim=cfg.embedding.dimension) as store:
+        stats = store.get_stats()
+        docs = store.list_documents()
+
+    st_tbl = Table(title="doc-rag Knowledge Graph Status", show_header=False)
+    st_tbl.add_column("Field", style="bold cyan")
+    st_tbl.add_column("Value")
+    for key in ("db_path", "sqlite_vec_version", "embedding_dim", "documents", "chunks", "entities", "relations"):
+        st_tbl.add_row(key, str(stats[key]))
+    console.print(st_tbl)
+
+    if docs:
+        d_tbl = Table(title="Indexed Documents")
+        d_tbl.add_column("File Name", style="bold cyan")
+        d_tbl.add_column("File Path", overflow="fold")
+        d_tbl.add_column("Chunks", justify="right")
+        d_tbl.add_column("SHA-256 (prefix)")
+        d_tbl.add_column("Temp Markdown", overflow="fold")
+        for d in docs:
+            d_tbl.add_row(
+                d["file_name"],
+                d["file_path"],
+                str(d["chunk_count"]),
+                str(d["file_hash"])[:12],
+                d["temp_md_path"],
+            )
+        console.print(d_tbl)
+
+
+@app.command("init")
+def cmd_init(
+    output: Path = typer.Option(Path("doc_rag.toml"), "--output", "-o", help="Destination config file."),
+    device: Literal["cpu", "cuda"] = typer.Option("cpu", "--device", help="Target hardware: cpu or cuda."),
+    force: bool = typer.Option(False, "--force", help="Overwrite existing config file."),
+) -> None:
+    """Create a starter `doc_rag.toml` configured for MiniCPM5 GGUF 4-bit on CPU or CUDA."""
+    target = output.expanduser().resolve()
+    if target.exists() and not force:
+        console.print(f"[yellow]{target} already exists. Use --force to overwrite.[/yellow]")
+        raise typer.Exit(code=1)
+
+    ngl = 99 if device == "cuda" else 0
+    template = f"""# Generated by doc-rag {__version__}
+
+[paths]
+temp_dir = ".temp"
+data_dir = ".data"
+db_path = ".data/knowledge_graph.db"
+hash_file = ".data/hashes.json"
+
+[llm]
+backend = "llama-server"
+base_url = "http://127.0.0.1:9092/v1"
+model = "MiniCPM5-2B-Q4_K_M"
+model_path = "models/MiniCPM5-2B-Q4_K_M.gguf"
+device = "{device}"
+n_gpu_layers = {ngl}
+context_size = 8192
+temperature = 0.2
+min_p = 0.0
+max_tokens = 2048
+
+[embedding]
+provider = "llama-server"
+base_url = "http://127.0.0.1:9092/v1"
+model = "MiniCPM5-2B-Q4_K_M"
+dimension = 768
+fallback_to_hash = true
+
+[ocr]
+enabled = true
+device = "{device}"
+lang = "en"
+use_structure_v3 = true
+use_llm_tool_calling = true
+auto_fallback_unparsed = true
+
+[converter]
+backend = "builtin"
+extensions = [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".txt", ".md"]
+render_scanned_pdf_pages = true
+
+[indexing]
+chunk_size = 1000
+chunk_overlap = 150
+extract_kg_with_llm = true
+
+[search]
+top_k = 8
+vector_weight = 0.50
+fts_weight = 0.25
+graph_weight = 0.25
+graph_hops = 1
+
+[mcp]
+transport = "stdio"
+host = "127.0.0.1"
+port = 8765
+"""
+    target.write_text(template, encoding="utf-8")
+    console.print(f"[green]Created[/green] {target} (device={device})")
+
+
+@app.command("doctor")
+def cmd_doctor(
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+) -> None:
+    """Check cross-platform dependencies (llama.cpp, CUDA, sqlite-vec, PaddleOCR, document tools)."""
+    cfg = _load_cfg(config)
+    tbl = Table(title=f"doc-rag {__version__} Environment Doctor ({platform.system()} {platform.machine()})")
+    tbl.add_column("Component", style="bold cyan")
+    tbl.add_column("Status")
+    tbl.add_column("Details")
+
+    # 1. sqlite-vec
+    try:
+        import sqlite_vec
+
+        c = sqlite3.connect(":memory:")
+        c.enable_load_extension(True)
+        sqlite_vec.load(c)
+        sv, vv = c.execute("SELECT sqlite_version(), vec_version()").fetchone()
+        c.close()
+        tbl.add_row("sqlite-vec", "[green]OK[/green]", f"sqlite {sv}, vec {vv}")
+    except Exception as exc:
+        tbl.add_row("sqlite-vec", "[red]MISSING[/red]", str(exc))
+
+    # 2. llama.cpp server & binary
+    llama_bin = shutil.which(cfg.llm.llama_server_bin)
+    with LLMClient(cfg.llm) as llm:
+        ok, msg = llm.health_check()
+    tbl.add_row(
+        "llama.cpp LLM",
+        "[green]OK[/green]" if ok else "[yellow]OFFLINE[/yellow]",
+        f"{msg} (binary: {llama_bin or 'not on PATH'})",
+    )
+
+    # 3. CUDA availability
+    nvsmi = shutil.which("nvidia-smi")
+    tbl.add_row(
+        "CUDA / GPU",
+        "[green]DETECTED[/green]" if nvsmi else "[dim]CPU-ONLY[/dim]",
+        f"nvidia-smi: {nvsmi or 'not found'} (configured device={cfg.llm.device})",
+    )
+
+    # 4. PaddleOCR
+    try:
+        import paddleocr  # type: ignore[import-not-found]
+
+        has_v3 = hasattr(paddleocr, "PPStructureV3")
+        tbl.add_row(
+            "PaddleOCR",
+            "[green]OK[/green]",
+            f"installed (PPStructureV3={'yes' if has_v3 else 'no'}, device={cfg.ocr.device})",
+        )
+    except ImportError:
+        tbl.add_row(
+            "PaddleOCR",
+            "[yellow]NOT INSTALLED[/yellow]",
+            "Install CPU: `pip install paddlepaddle paddleocr` (or paddlepaddle-gpu for CUDA)",
+        )
+
+    # 5. Legacy .doc support
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    antiword = shutil.which("antiword")
+    doc_tools = ", ".join(x for x in (soffice, antiword) if x) or "none (optional; needed only for legacy .doc)"
+    tbl.add_row(
+        "Legacy .doc",
+        "[green]OK[/green]" if (soffice or antiword) else "[dim]OPTIONAL[/dim]",
+        doc_tools,
+    )
+
+    console.print(tbl)

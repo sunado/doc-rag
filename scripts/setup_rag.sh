@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Local-first setup script for doc-rag:
+#   1. Ensures `uv` is available (installs locally into ./.tools/uv if missing)
+#   2. Creates local ./.venv and installs doc-rag + dependencies
+#   3. Installs PaddleOCR (CPU or CUDA) and pre-downloads PaddleOCR models locally
+#   4. Sets executable permissions on helper scripts and creates default doc_rag.toml (port 9092)
+#
+# Usage:
+#   ./scripts/setup_rag.sh [cpu|cuda]
+#
+# Optional env vars:
+#   SKIP_OCR=1             Skip installing PaddleOCR packages
+#   SKIP_OCR_DOWNLOAD=1    Skip pre-downloading PaddleOCR model weights
+#   OCR_LANG=en            Default PaddleOCR language (default: en)
+#   PADDLE_CUDA_INDEX_URL  Custom PaddlePaddle GPU wheel index URL for CUDA mode
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
+
+MODE="${1:-cpu}"
+if [[ "$MODE" != "cpu" && "$MODE" != "cuda" ]]; then
+  echo "Usage: $0 [cpu|cuda]" >&2
+  exit 1
+fi
+
+SKIP_OCR="${SKIP_OCR:-0}"
+SKIP_OCR_DOWNLOAD="${SKIP_OCR_DOWNLOAD:-0}"
+OCR_LANG="${OCR_LANG:-en}"
+TOOLS_DIR="$PROJECT_ROOT/.tools"
+LOCAL_UV_DIR="$TOOLS_DIR/uv"
+VENV_DIR="$PROJECT_ROOT/.venv"
+
+mkdir -p "$TOOLS_DIR" "$PROJECT_ROOT/models"
+
+# 1. Ensure uv is installed (prefer existing uv, otherwise install locally under ./.tools/uv)
+if [ -x "$LOCAL_UV_DIR/uv" ]; then
+  UV_BIN="$LOCAL_UV_DIR/uv"
+elif command -v uv >/dev/null 2>&1; then
+  UV_BIN="$(command -v uv)"
+else
+  echo "[setup_rag] Installing uv locally into $LOCAL_UV_DIR ..."
+  mkdir -p "$LOCAL_UV_DIR"
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$LOCAL_UV_DIR" INSTALLER_NO_MODIFY_PATH=1 sh
+  UV_BIN="$LOCAL_UV_DIR/uv"
+fi
+echo "[setup_rag] Using uv: $UV_BIN"
+
+# 2. Create local virtual environment and install doc-rag + core libraries
+cd "$PROJECT_ROOT"
+if [ ! -d "$VENV_DIR" ]; then
+  echo "[setup_rag] Creating local virtual environment at $VENV_DIR ..."
+  "$UV_BIN" venv "$VENV_DIR"
+fi
+
+echo "[setup_rag] Installing doc-rag core packages into .venv ..."
+"$UV_BIN" pip install --python "$VENV_DIR/bin/python" -e ".[dev]"
+
+# 3. Install PaddleOCR (CPU or CUDA)
+if [ "$SKIP_OCR" != "1" ]; then
+  if [ "$MODE" = "cuda" ]; then
+    echo "[setup_rag] Installing PaddleOCR (CUDA mode)..."
+    if [ -n "${PADDLE_CUDA_INDEX_URL:-}" ]; then
+      "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddlepaddle-gpu --extra-index-url "$PADDLE_CUDA_INDEX_URL"
+    else
+      # Default official PaddlePaddle CUDA 12.6 index; override via PADDLE_CUDA_INDEX_URL for other CUDA versions
+      "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddlepaddle-gpu \
+        --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/ || {
+          echo "[setup_rag] Warning: paddlepaddle-gpu wheel failed for default CUDA index; installing CPU paddlepaddle fallback." >&2
+          "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddlepaddle
+        }
+    fi
+    "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddleocr
+  else
+    echo "[setup_rag] Installing PaddleOCR (CPU mode)..."
+    "$UV_BIN" pip install --python "$VENV_DIR/bin/python" -e ".[ocr-cpu]"
+  fi
+
+  # 4. Pre-download PaddleOCR models so first `doc_rag index` run is instant/offline-ready
+  if [ "$SKIP_OCR_DOWNLOAD" != "1" ]; then
+    echo "[setup_rag] Downloading PaddleOCR models (device=$MODE, lang=$OCR_LANG)..."
+    "$VENV_DIR/bin/python" - "$MODE" "$OCR_LANG" <<'PYEOF'
+import sys, tempfile
+from pathlib import Path
+from PIL import Image, ImageDraw
+
+mode = sys.argv[1]
+lang = sys.argv[2]
+device = "gpu" if mode == "cuda" else "cpu"
+
+with tempfile.TemporaryDirectory() as tmp:
+    img_path = Path(tmp) / "warmup.png"
+    img = Image.new("RGB", (320, 120), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.text((20, 40), "doc-rag OCR warmup", fill=(0, 0, 0))
+    img.save(img_path)
+
+    import paddleocr
+
+    if hasattr(paddleocr, "PPStructureV3"):
+        print("[setup_rag] Initializing PPStructureV3 to download layout & table models...")
+        try:
+            pipe = paddleocr.PPStructureV3(
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+                use_table_recognition=True,
+                device=device,
+            )
+            list(pipe.predict(input=str(img_path)))
+            print("[setup_rag] PPStructureV3 models downloaded successfully.")
+            sys.exit(0)
+        except Exception as exc:
+            print(f"[setup_rag] PPStructureV3 warmup warning ({exc}); warming up standard PaddleOCR...")
+
+    try:
+        ocr = paddleocr.PaddleOCR(lang=lang, device=device)
+        if hasattr(ocr, "predict"):
+            list(ocr.predict(str(img_path)))
+        else:
+            ocr.ocr(str(img_path))
+    except TypeError:
+        ocr = paddleocr.PaddleOCR(use_angle_cls=True, lang=lang, use_gpu=(mode == "cuda"), show_log=False)
+        ocr.ocr(str(img_path), cls=True)
+    print("[setup_rag] PaddleOCR models downloaded successfully.")
+PYEOF
+  fi
+fi
+
+# 5. Make scripts executable and initialize local default doc_rag.toml (port 9092) if absent
+chmod +x "$SCRIPT_DIR/start_llama_server.sh" "$SCRIPT_DIR/setup_rag.sh" "$SCRIPT_DIR/doc_rag.sh"
+if [ -f "$PROJECT_ROOT/doc_rag" ]; then
+  chmod +x "$PROJECT_ROOT/doc_rag"
+fi
+
+if [ ! -f "$PROJECT_ROOT/doc_rag.toml" ]; then
+  "$VENV_DIR/bin/doc-rag" init --device "$MODE" --output "$PROJECT_ROOT/doc_rag.toml"
+fi
+
+echo ""
+echo "============================================================"
+echo " doc-rag local setup complete (mode: $MODE)"
+echo "============================================================"
+echo "Add doc_rag to your PATH manually:"
+echo "  export PATH=\"$PROJECT_ROOT:$PROJECT_ROOT/scripts:\$PATH\""
+echo ""
+echo "Next steps:"
+echo "  1. Start llama.cpp server (auto-downloads llama-server + MiniCPM5 GGUF on port 9092):"
+echo "       $SCRIPT_DIR/start_llama_server.sh $MODE"
+echo "  2. Run doc_rag from anywhere:"
+echo "       doc_rag doctor"
+echo "       doc_rag index /path/to/your_docs"
+echo "       doc_rag search \"Your question\" --target /path/to/your_docs"
+echo "       doc_rag serve-mcp --target /path/to/your_docs"
+echo "============================================================"

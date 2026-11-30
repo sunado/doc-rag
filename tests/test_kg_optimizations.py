@@ -1,0 +1,409 @@
+"""Tests for KG extraction optimizations: batching, compact JSON schema, smart routing/caching, and concurrency."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from doc_rag.config import AppConfig, IndexingConfig, LLMConfig
+from doc_rag.estimator import estimate_index_time
+from doc_rag.indexer import DocumentIndexer
+from doc_rag.kg import (
+    KnowledgeGraphExtractor,
+    KnowledgeGraphStore,
+    chunk_markdown_document,
+    should_use_heuristic_routing,
+)
+from doc_rag.kg.extractor import _merge_chunk_batch_text, _parse_kg_json
+from doc_rag.llm.client import ChatResponse, LLMClient
+from doc_rag.models import ChunkRecord, SourcePosition
+
+
+class RecordingKGLLMClient:
+    """Thread-safe stub LLM client that records prompts, response_format, and concurrency."""
+
+    def __init__(self, response_json: dict[str, Any] | None = None, delay: float = 0.0) -> None:
+        self.response_json = response_json or {
+            "e": [
+                ["Apollo Engine", "PRODUCT"],
+                ["MiniCPM5", "TECH"],
+                ["CloudGuard", "PRODUCT"],
+                ["Acme Corp", "ORG"],
+            ],
+            "r": [
+                ["Apollo Engine", "USES", "MiniCPM5"],
+                ["Acme Corp", "BUILDS", "CloudGuard"],
+            ],
+        }
+        self.delay = delay
+        self.calls: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._in_flight = 0
+        self.max_in_flight = 0
+
+    def close(self) -> None:
+        pass
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        response_format: dict[str, Any] | None = None,
+    ) -> ChatResponse:
+        with self._lock:
+            self._in_flight += 1
+            if self._in_flight > self.max_in_flight:
+                self.max_in_flight = self._in_flight
+            self.calls.append(
+                {
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "response_format": response_format,
+                }
+            )
+        try:
+            if self.delay > 0:
+                time.sleep(self.delay)
+            return ChatResponse(content=json.dumps(self.response_json))
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+
+
+def _make_chunk(
+    idx: int,
+    content: str,
+    *,
+    page: str = "Page 1",
+    section: str = "Overview",
+    char_start: int = 0,
+    char_end: int | None = None,
+) -> ChunkRecord:
+    end = char_end if char_end is not None else (char_start + len(content))
+    return ChunkRecord(
+        chunk_index=idx,
+        content=content,
+        position=SourcePosition(
+            file_path="/tmp/doc.md",
+            file_name="doc.md",
+            page_or_sheet=page,
+            section_title=section,
+            start_line=idx * 10 + 1,
+            end_line=idx * 10 + 10,
+            char_start=char_start,
+            char_end=end,
+        ),
+    )
+
+
+def test_parse_kg_json_supports_compact_and_verbose_formats() -> None:
+    compact_raw = json.dumps(
+        {
+            "e": [["MiniCPM5", "TECH"], ["sqlite-vec", "TECH"]],
+            "r": [["MiniCPM5", "POWERS", "sqlite-vec"]],
+        }
+    )
+    compact = _parse_kg_json(compact_raw, max_entities=12)
+    assert compact is not None
+    assert [e.name for e in compact.entities] == ["MiniCPM5", "sqlite-vec"]
+    assert compact.entities[0].entity_type == "TECH"
+    assert len(compact.relations) == 1
+    assert compact.relations[0].relation_type == "POWERS"
+
+    verbose_raw = json.dumps(
+        {
+            "entities": [
+                {"name": "Acme Corp", "type": "ORG", "description": "Security vendor"},
+                {"name": "CloudGuard", "type": "PRODUCT", "description": "Firewall"},
+            ],
+            "relations": [
+                {"source": "Acme Corp", "target": "CloudGuard", "type": "launched", "description": "2026"},
+            ],
+        }
+    )
+    verbose = _parse_kg_json(verbose_raw, max_entities=12)
+    assert verbose is not None
+    assert len(verbose.entities) == 2
+    assert verbose.entities[0].description == "Security vendor"
+    assert verbose.relations[0].relation_type == "LAUNCHED"
+
+
+def test_batching_merges_chunks_dedups_overlap_and_attributes_entities() -> None:
+    overlap_line = "Shared architectural boundary line connecting both chunks cleanly."
+    c0_text = (
+        "Apollo Engine is our primary retrieval orchestration service using MiniCPM5 for local inference. "
+        "It handles high-throughput indexing across enterprise document repositories.\n"
+        + overlap_line
+    )
+    c1_text = (
+        overlap_line
+        + "\nAcme Corp builds CloudGuard to protect multi-cloud workloads and enforce zero-trust policies "
+        "across production Kubernetes clusters."
+    )
+    c0 = _make_chunk(0, c0_text, char_start=0, char_end=len(c0_text))
+    c1 = _make_chunk(
+        1,
+        c1_text,
+        char_start=len(c0_text) - len(overlap_line),
+        char_end=len(c0_text) - len(overlap_line) + len(c1_text),
+    )
+
+    merged, combined_sec = _merge_chunk_batch_text([c0, c1], chunk_overlap=150)
+    assert merged.count(overlap_line) == 1
+    assert combined_sec == "Overview"
+
+    cfg = IndexingConfig(
+        kg_batch_chars=3200,
+        kg_batch_max_chunks=4,
+        kg_compact_schema=True,
+        kg_use_json_schema=True,
+        kg_max_tokens=320,
+    )
+    stub = RecordingKGLLMClient()
+    extractor = KnowledgeGraphExtractor(stub, cfg)  # type: ignore[arg-type]
+
+    results = extractor.extract_chunks([c0, c1], concurrency=1)
+    assert len(results) == 2
+    # Both chunks merged into 1 single LLM call
+    assert len(stub.calls) == 1
+    assert extractor.last_stats.llm_batches == 1
+    assert extractor.last_stats.llm_calls == 1
+    assert stub.calls[0]["max_tokens"] == 320
+    assert stub.calls[0]["response_format"] is not None
+    assert stub.calls[0]["response_format"]["type"] == "json_schema"
+
+    # Entities & relations are accurately mapped back to the chunk where they appear
+    c0_names = {e.name for e in results[0].entities}
+    c1_names = {e.name for e in results[1].entities}
+    assert "Apollo Engine" in c0_names
+    assert "MiniCPM5" in c0_names
+    assert "CloudGuard" not in c0_names
+    assert "Acme Corp" in c1_names
+    assert "CloudGuard" in c1_names
+    assert any(r.source == "Apollo Engine" and r.target == "MiniCPM5" for r in results[0].relations)
+    assert any(r.source == "Acme Corp" and r.target == "CloudGuard" for r in results[1].relations)
+
+
+def test_smart_routing_and_content_hash_cache() -> None:
+    cfg = IndexingConfig(
+        kg_smart_routing=True,
+        kg_min_chunk_chars=140,
+        kg_skip_tables=True,
+        kg_cache_enabled=True,
+        kg_batch_chars=0,  # disable batching to isolate routing + cache behavior
+    )
+
+    # Short chunk -> heuristic
+    short_routed, short_reason = should_use_heuristic_routing("Short title line.", cfg)
+    assert short_routed is True
+    assert short_reason == "short"
+
+    # Markdown table-dominant chunk -> heuristic
+    table_chunk_text = "\n".join(
+        [
+            "| Service | Owner | Latency |",
+            "| --- | --- | --- |",
+            "| AuthAPI | Security | 12ms |",
+            "| SearchAPI | Platform | 24ms |",
+            "| BillingAPI | Finance | 18ms |",
+            "| MetricsAPI | SRE | 15ms |",
+        ]
+    )
+    table_routed, table_reason = should_use_heuristic_routing(table_chunk_text, cfg)
+    assert table_routed is True
+    assert table_reason == "table"
+
+    # Prose chunk -> LLM
+    prose = (
+        "Apollo Engine integrates with MiniCPM5 and sqlite-vec to deliver hybrid vector, full-text, "
+        "and knowledge graph retrieval across local enterprise document repositories."
+    )
+    prose_routed, _ = should_use_heuristic_routing(prose, cfg)
+    assert prose_routed is False
+
+    stub = RecordingKGLLMClient()
+    extractor = KnowledgeGraphExtractor(stub, cfg)  # type: ignore[arg-type]
+
+    chunks = [
+        _make_chunk(0, "Short header."),
+        _make_chunk(1, table_chunk_text, page="Sheet 'Metrics'"),
+        _make_chunk(2, prose, page="Page 1"),
+        _make_chunk(3, prose, page="Page 2"),  # identical content -> cache hit!
+    ]
+    results = extractor.extract_chunks(chunks, concurrency=1)
+    assert len(results) == 4
+    assert extractor.last_stats.heuristic_routed == 2
+    assert extractor.last_stats.llm_calls == 1
+    assert extractor.last_stats.cache_hits == 1
+    assert len(stub.calls) == 1
+
+
+def test_parallel_kg_extraction_runs_concurrently() -> None:
+    cfg = IndexingConfig(
+        kg_batch_chars=0,  # 1 chunk per batch to create 4 independent batches
+        kg_smart_routing=False,
+        kg_cache_enabled=False,
+    )
+    stub = RecordingKGLLMClient(delay=0.08)
+    extractor = KnowledgeGraphExtractor(stub, cfg)  # type: ignore[arg-type]
+
+    chunks = [
+        _make_chunk(
+            i,
+            f"Apollo Engine module {i} coordinates with MiniCPM5 to analyze enterprise compliance policies.",
+            page=f"Page {i + 1}",
+        )
+        for i in range(4)
+    ]
+    results = extractor.extract_chunks(chunks, concurrency=4)
+    assert len(results) == 4
+    assert len(stub.calls) == 4
+    assert stub.max_in_flight >= 2
+
+
+def test_effective_kg_concurrency_auto_and_override() -> None:
+    idx_auto = IndexingConfig(kg_concurrency=0)
+    assert idx_auto.effective_kg_concurrency(LLMConfig(backend="llama-server", device="cpu")) == 1
+    assert idx_auto.effective_kg_concurrency(LLMConfig(backend="llama-server", device="cuda")) == 4
+    assert idx_auto.effective_kg_concurrency(LLMConfig(backend="llama-cpp-python", device="cuda")) == 1
+
+    idx_custom = IndexingConfig(kg_concurrency=6)
+    assert idx_custom.effective_kg_concurrency(LLMConfig(backend="llama-server", device="cpu")) == 6
+    assert idx_custom.effective_kg_concurrency(LLMConfig(backend="llama-cpp-python", device="cuda")) == 1
+
+    # KV cache quantization defaults: q8_0 on GPU (cuda), q4_0 on CPU, with explicit override support
+    cpu_llm = LLMConfig(device="cpu")
+    cuda_llm = LLMConfig(device="cuda")
+    custom_llm = LLMConfig(device="cpu", cache_type_k="q8_0", cache_type_v="f16")
+    assert cpu_llm.effective_cache_type_k() == "q4_0"
+    assert cpu_llm.effective_cache_type_v() == "q4_0"
+    assert cuda_llm.effective_cache_type_k() == "q8_0"
+    assert cuda_llm.effective_cache_type_v() == "q8_0"
+    assert custom_llm.effective_cache_type_k() == "q8_0"
+    assert custom_llm.effective_cache_type_v() == "f16"
+
+
+def test_llm_client_retries_without_response_format_on_http_400() -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if "response_format" in body:
+            return httpx.Response(400, json={"error": "unsupported response_format"})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"e":[["Acme","ORG"]],"r":[]}'}}]},
+        )
+
+    cfg = LLMConfig(backend="llama-server", base_url="http://mock-llama/v1")
+    client = LLMClient(cfg)
+    client._http.close()
+    client._http = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        resp1 = client.chat(
+            messages=[{"role": "user", "content": "hi"}],
+            response_format={"type": "json_schema", "json_schema": {"name": "t", "schema": {}}},
+        )
+        assert '"Acme"' in resp1.content
+        assert len(seen_payloads) == 2
+        assert "response_format" in seen_payloads[0]
+        assert "response_format" not in seen_payloads[1]
+        assert client._response_format_supported is False
+
+        # Subsequent call skips response_format directly (1 HTTP request)
+        resp2 = client.chat(
+            messages=[{"role": "user", "content": "hi again"}],
+            response_format={"type": "json_schema", "json_schema": {"name": "t", "schema": {}}},
+        )
+        assert '"Acme"' in resp2.content
+        assert len(seen_payloads) == 3
+        assert "response_format" not in seen_payloads[2]
+    finally:
+        client.close()
+
+
+def test_indexer_end_to_end_with_optimized_llm_kg(tmp_path: Path) -> None:
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    doc_text = "\n\n".join(
+        [
+            "# Architecture",
+            (
+                "Apollo Engine uses MiniCPM5 for local entity extraction and hybrid search. "
+                "The pipeline stores chunks inside sqlite-vec with FTS5 lexical scoring. " * 6
+            ),
+            "## Security",
+            (
+                "Acme Corp operates CloudGuard across multi-region deployments for zero-trust auditing. "
+                "Automated telemetry streams report directly to the Security Operations Center. " * 6
+            ),
+        ]
+    )
+    (docs_dir / "arch.md").write_text(doc_text, encoding="utf-8")
+
+    cfg = AppConfig()
+    cfg.paths.temp_dir = tmp_path / ".temp"
+    cfg.paths.db_path = tmp_path / ".data" / "kg.db"
+    cfg.embedding.provider = "hash"
+    cfg.embedding.dimension = 128
+    cfg.ocr.enabled = False
+    cfg.indexing.chunk_size = 500
+    cfg.indexing.chunk_overlap = 80
+    cfg.indexing.extract_kg_with_llm = True
+    cfg.indexing.kg_batch_chars = 3200
+    cfg.indexing.kg_batch_max_chunks = 4
+
+    stub = RecordingKGLLMClient()
+    progress: list[str] = []
+    with DocumentIndexer(config=cfg, llm_client=stub) as indexer:  # type: ignore[arg-type]
+        summary = indexer.index_folder(docs_dir, on_progress=progress.append)
+
+    assert summary.indexed == 1
+    assert summary.total_chunks >= 3
+    # Batched: fewer LLM calls than total chunks
+    assert 1 <= len(stub.calls) < summary.total_chunks
+    assert any("LLM calls" in line for line in progress)
+
+    with KnowledgeGraphStore(cfg.paths.db_path, embedding_dim=128) as store:
+        stats = store.get_stats()
+        assert stats["chunks"] == summary.total_chunks
+        assert stats["entities"] >= 2
+        assert stats["relations"] >= 1
+
+
+def test_estimator_reflects_kg_optimizations(tmp_path: Path) -> None:
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "manual.md").write_text(
+        "# System Manual\n\n" + ("Apollo Engine processes enterprise compliance reports locally. " * 120),
+        encoding="utf-8",
+    )
+
+    cfg_unopt = AppConfig()
+    cfg_unopt.apply_target_sibling_layout(docs_dir)
+    cfg_unopt.embedding.provider = "hash"
+    cfg_unopt.ocr.enabled = False
+    cfg_unopt.indexing.kg_batch_chars = 0
+    cfg_unopt.indexing.kg_compact_schema = False
+    cfg_unopt.indexing.kg_smart_routing = False
+    cfg_unopt.indexing.kg_concurrency = 1
+
+    cfg_opt = AppConfig()
+    cfg_opt.apply_target_sibling_layout(docs_dir)
+    cfg_opt.embedding.provider = "hash"
+    cfg_opt.ocr.enabled = False
+
+    est_unopt = estimate_index_time(docs_dir, cfg_unopt, probe=False)
+    est_opt = estimate_index_time(docs_dir, cfg_opt, probe=False)
+
+    # Batching + compact schema should significantly reduce estimated KG duration
+    assert est_opt.kg_seconds < est_unopt.kg_seconds * 0.35

@@ -31,6 +31,12 @@ class LLMConfig(BaseModel):
     device: Literal["cpu", "cuda"] = "cpu"
     n_gpu_layers: int = 0
     context_size: int = 8192
+    # 0 = auto (4 slots on cuda for continuous batching, 1 on cpu)
+    parallel_slots: int = 0
+    flash_attn: Literal["on", "off", "auto"] = "on"
+    # KV cache quantization types (empty = auto: q8_0 on GPU/cuda, q4_0 on cpu)
+    cache_type_k: str = ""
+    cache_type_v: str = ""
     temperature: float = 0.2
     # MiniCPM5 recommends min_p=0.0 on llama.cpp to avoid repetition loops
     min_p: float = 0.0
@@ -43,6 +49,21 @@ class LLMConfig(BaseModel):
         if self.device == "cuda":
             return self.n_gpu_layers if self.n_gpu_layers != 0 else 99
         return 0
+
+    def effective_parallel_slots(self) -> int:
+        if self.parallel_slots > 0:
+            return self.parallel_slots
+        return 4 if self.device == "cuda" else 1
+
+    def effective_cache_type_k(self) -> str:
+        if self.cache_type_k.strip():
+            return self.cache_type_k.strip()
+        return "q8_0" if self.device == "cuda" else "q4_0"
+
+    def effective_cache_type_v(self) -> str:
+        if self.cache_type_v.strip():
+            return self.cache_type_v.strip()
+        return "q8_0" if self.device == "cuda" else "q4_0"
 
 
 class EmbeddingConfig(BaseModel):
@@ -81,6 +102,27 @@ class IndexingConfig(BaseModel):
     chunk_overlap: int = 150
     extract_kg_with_llm: bool = True
     max_entities_per_chunk: int = 12
+    # Batch adjacent chunks into one KG LLM call (keeps retrieval chunks small for exact citations)
+    kg_batch_chars: int = 3200
+    kg_batch_max_chunks: int = 4
+    # Compact JSON output schema & llama-server response_format enforcement
+    kg_compact_schema: bool = True
+    kg_use_json_schema: bool = True
+    kg_max_tokens: int = 384
+    # Smart hybrid routing (heuristic for very short/table chunks) + content-hash deduplication cache
+    kg_smart_routing: bool = True
+    kg_min_chunk_chars: int = 140
+    kg_skip_tables: bool = True
+    kg_cache_enabled: bool = True
+    # Parallel KG LLM workers (0 = auto: 4 on cuda llama-server, 1 on cpu / llama-cpp-python)
+    kg_concurrency: int = 0
+
+    def effective_kg_concurrency(self, llm_config: LLMConfig) -> int:
+        if llm_config.backend != "llama-server":
+            return 1
+        if self.kg_concurrency > 0:
+            return self.kg_concurrency
+        return 4 if llm_config.device == "cuda" else 1
 
 
 class SearchConfig(BaseModel):
@@ -179,6 +221,8 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_OCR_ENGINE": ("ocr", "engine"),
         "DOC_RAG_OCR_DEVICE": ("ocr", "device"),
         "DOC_RAG_OCR_LANG": ("ocr", "lang"),
+        "DOC_RAG_KG_CONCURRENCY": ("indexing", "kg_concurrency"),
+        "DOC_RAG_KG_BATCH_CHARS": ("indexing", "kg_batch_chars"),
     }
     for env_key, (section, field_name) in mapping.items():
         val = os.environ.get(env_key)

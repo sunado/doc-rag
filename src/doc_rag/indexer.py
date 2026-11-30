@@ -114,16 +114,25 @@ class DocumentIndexer:
             chunk_texts = [c.content for c in chunks]
             chunk_embeddings = self.embedding_client.embed_texts(chunk_texts)
 
+            concurrency = self.config.indexing.effective_kg_concurrency(self.config.llm)
+            kg_results = self.kg_extractor.extract_chunks(chunks, concurrency=concurrency)
+            kg_stats = self.kg_extractor.last_stats
+            if on_status and self.config.indexing.extract_kg_with_llm and len(chunks) > 0:
+                on_status(
+                    f"  KG extracted ({len(chunks)} chunks -> "
+                    f"{kg_stats.llm_calls} LLM calls, "
+                    f"{kg_stats.cache_hits} cached, "
+                    f"{kg_stats.heuristic_routed} heuristic-routed"
+                    + (f", workers={concurrency}" if concurrency > 1 else "")
+                    + ")"
+                )
+
             chunk_entities = []
             chunk_relations = []
             unique_entities: dict[str, EntityItem] = {}
             total_rels = 0
 
-            for chunk in chunks:
-                kg_res = self.kg_extractor.extract(
-                    chunk.content,
-                    section_title=chunk.position.section_title,
-                )
+            for kg_res in kg_results:
                 chunk_entities.append(kg_res.entities)
                 chunk_relations.append(kg_res.relations)
                 total_rels += len(kg_res.relations)

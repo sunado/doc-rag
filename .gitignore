@@ -19,3 +19,5 @@ sample/
 # OS
 .DS_Store
 Thumbs.db
+doc_rag.toml
+

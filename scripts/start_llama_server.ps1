@@ -15,7 +15,13 @@ param(
     [string]$Mode = "cpu",
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 9992,
-    [int]$CtxSize = 8192,
+    [int]$CtxSize = 0,
+    [int]$Parallel = 0,
+    [ValidateSet("on", "off", "auto")]
+    [string]$FlashAttn = "on",
+    [string]$CacheTypeK = "",
+    [string]$CacheTypeV = "",
+    [string]$CudaVersion = "13",
     [string]$ModelRepo = "openbmb/MiniCPM5-2B-GGUF",
     [string]$ModelFile = "MiniCPM5-2B-Q4_K_M.gguf",
     [switch]$Background
@@ -43,7 +49,17 @@ function Test-BackendMatchesMode([string]$BinPath) {
         return [bool](Get-ChildItem -Path $binDir -Filter "ggml-vulkan*.dll" -ErrorAction SilentlyContinue)
     }
     if ($Mode -eq "cuda") {
-        return [bool](Get-ChildItem -Path $binDir -Filter "ggml-cuda*.dll" -ErrorAction SilentlyContinue)
+        if (-not (Get-ChildItem -Path $binDir -Filter "ggml-cuda*.dll" -ErrorAction SilentlyContinue)) {
+            return $false
+        }
+        $markerPath = Join-Path $ModeLlamaDir ".cuda-version"
+        if (Test-Path $markerPath) {
+            return ((Get-Content -Path $markerPath -Raw).Trim() -eq $CudaVersion)
+        }
+        $verDll = Get-ChildItem -Path $ModeLlamaDir -Filter "cudart64_${CudaVersion}*.dll" -Recurse -ErrorAction SilentlyContinue
+        if ($verDll) { return $true }
+        $anyCudart = Get-ChildItem -Path $ModeLlamaDir -Filter "cudart64_*.dll" -Recurse -ErrorAction SilentlyContinue
+        return (-not $anyCudart)
     }
     return $true
 }
@@ -79,7 +95,7 @@ if (-not $LlamaBin) {
         $winAssets = $release.assets | Where-Object { $_.name -like "llama-*" -and $_.name -match "bin-win-" -and $_.name -match "-x64\.zip$" }
         if (-not $winAssets) { continue }
         if ($Mode -eq "cuda") {
-            $chosen = $winAssets | Where-Object { $_.name -match "cuda-12" } | Select-Object -First 1
+            $chosen = $winAssets | Where-Object { $_.name -match "cuda-$([regex]::Escape($CudaVersion))" } | Sort-Object name -Descending | Select-Object -First 1
             if (-not $chosen) {
                 $chosen = $winAssets | Where-Object { $_.name -match "-cuda-" } | Sort-Object name -Descending | Select-Object -First 1
             }
@@ -98,12 +114,18 @@ if (-not $LlamaBin) {
         throw "Could not locate a Windows x64 ($Mode) llama.cpp release asset."
     }
 
+    if ($Mode -eq "cuda" -and (Test-Path $ModeLlamaDir)) {
+        Get-ChildItem -Path $ModeLlamaDir -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+    }
     foreach ($asset in @($chosen, $cudart) | Where-Object { $_ -ne $null }) {
         $zipPath = Join-Path $ModeLlamaDir $asset.name
         Write-Host "[start_llama_server] Downloading $($asset.name) ..."
         Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
         Expand-Archive -Path $zipPath -DestinationPath $ModeLlamaDir -Force
         Remove-Item $zipPath -Force
+    }
+    if ($Mode -eq "cuda") {
+        Set-Content -Path (Join-Path $ModeLlamaDir ".cuda-version") -Value $CudaVersion -NoNewline
     }
     $LlamaBin = Find-LlamaServer
     if (-not $LlamaBin) { throw "Failed to locate llama-server.exe after extraction." }
@@ -122,22 +144,32 @@ if (-not (Test-Path $ModelPath)) {
     Move-Item -Path $partPath -Destination $ModelPath -Force
 }
 
-$Ngl = if ($Mode -eq "cuda" -or $Mode -eq "vulkan") { 99 } else { 0 }
+$IsGpu = ($Mode -eq "cuda" -or $Mode -eq "vulkan")
+$Ngl = if ($IsGpu) { 99 } else { 0 }
+$EffectiveParallel = if ($Parallel -gt 0) { $Parallel } elseif ($IsGpu) { 4 } else { 1 }
+$EffectiveCtxSize = if ($CtxSize -gt 0) { $CtxSize } elseif ($IsGpu) { 16384 } else { 8192 }
+$EffectiveCacheTypeK = if ($CacheTypeK) { $CacheTypeK } elseif ($IsGpu) { "q8_0" } else { "q4_0" }
+$EffectiveCacheTypeV = if ($CacheTypeV) { $CacheTypeV } elseif ($IsGpu) { "q8_0" } else { "q4_0" }
 $ArgsList = @(
     "-m", $ModelPath,
     "--host", $HostAddr,
     "--port", "$Port",
-    "-c", "$CtxSize",
+    "-c", "$EffectiveCtxSize",
     "-ngl", "$Ngl",
+    "-np", "$EffectiveParallel",
+    "-fa", "$FlashAttn",
+    "-ctk", "$EffectiveCacheTypeK",
+    "-ctv", "$EffectiveCacheTypeV",
+    "--cache-prompt",
     "--min-p", "0.0",
     "--jinja",
     "--embedding"
 )
 
 if ($Background) {
-    Write-Host "[start_llama_server] Starting llama-server in background ($Mode, -ngl $Ngl) on http://${HostAddr}:${Port} ..."
+    Write-Host "[start_llama_server] Starting llama-server in background ($Mode, -ngl $Ngl, -np $EffectiveParallel, -fa $FlashAttn, -ctk $EffectiveCacheTypeK, -ctv $EffectiveCacheTypeV) on http://${HostAddr}:${Port} ..."
     Start-Process -FilePath $LlamaBin -ArgumentList $ArgsList -WindowStyle Hidden
 } else {
-    Write-Host "[start_llama_server] Starting llama-server ($Mode, -ngl $Ngl) on http://${HostAddr}:${Port} ..."
+    Write-Host "[start_llama_server] Starting llama-server ($Mode, -ngl $Ngl, -np $EffectiveParallel, -fa $FlashAttn, -ctk $EffectiveCacheTypeK, -ctv $EffectiveCacheTypeV) on http://${HostAddr}:${Port} ..."
     & $LlamaBin @ArgsList
 }

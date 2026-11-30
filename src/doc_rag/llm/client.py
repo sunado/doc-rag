@@ -12,6 +12,7 @@ import math
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,9 +85,14 @@ class LLMClient:
 
     def __init__(self, config: LLMConfig) -> None:
         self.config = config
-        self._http = httpx.Client(timeout=config.timeout_seconds)
+        self._http = httpx.Client(
+            timeout=config.timeout_seconds,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
         self._local_llm: Any = None
         self._server_proc: subprocess.Popen[bytes] | None = None
+        self._lock = threading.Lock()
+        self._response_format_supported = True
 
     def close(self) -> None:
         self._http.close()
@@ -135,51 +141,63 @@ class LLMClient:
         """Optionally launch `llama-server` locally if `auto_start_server=True`."""
         if self.config.backend != "llama-server" or not self.config.auto_start_server:
             return
-        ok, _ = self.health_check()
-        if ok:
-            return
-
-        binary = shutil.which(self.config.llama_server_bin)
-        if not binary:
-            raise RuntimeError(
-                f"auto_start_server is enabled, but '{self.config.llama_server_bin}' was not found on PATH."
-            )
-        model_path = Path(self.config.model_path).expanduser().resolve()
-        if not model_path.exists():
-            raise FileNotFoundError(f"GGUF model not found for auto-start: {model_path}")
-
-        parsed = urlparse(self.config.base_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 9992
-        cmd = [
-            binary,
-            "-m",
-            str(model_path),
-            "--host",
-            host,
-            "--port",
-            str(port),
-            "-c",
-            str(self.config.context_size),
-            "-ngl",
-            str(self.config.effective_gpu_layers()),
-            "--min-p",
-            str(self.config.min_p),
-            "--jinja",
-        ]
-        logger.info("Starting llama-server: %s", " ".join(cmd))
-        self._server_proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        deadline = time.time() + 45.0
-        while time.time() < deadline:
+        with self._lock:
             ok, _ = self.health_check()
             if ok:
                 return
-            time.sleep(0.5)
-        raise RuntimeError("Timed out waiting for auto-started llama-server to become healthy.")
+
+            binary = shutil.which(self.config.llama_server_bin)
+            if not binary:
+                raise RuntimeError(
+                    f"auto_start_server is enabled, but '{self.config.llama_server_bin}' was not found on PATH."
+                )
+            model_path = Path(self.config.model_path).expanduser().resolve()
+            if not model_path.exists():
+                raise FileNotFoundError(f"GGUF model not found for auto-start: {model_path}")
+
+            parsed = urlparse(self.config.base_url)
+            host = parsed.hostname or "127.0.0.1"
+            port = parsed.port or 9992
+            slots = self.config.effective_parallel_slots()
+            ctx_size = max(self.config.context_size, 4096 * slots) if slots > 1 else self.config.context_size
+            cmd = [
+                binary,
+                "-m",
+                str(model_path),
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "-c",
+                str(ctx_size),
+                "-ngl",
+                str(self.config.effective_gpu_layers()),
+                "-np",
+                str(slots),
+                "-fa",
+                str(self.config.flash_attn),
+                "-ctk",
+                self.config.effective_cache_type_k(),
+                "-ctv",
+                self.config.effective_cache_type_v(),
+                "--cache-prompt",
+                "--min-p",
+                str(self.config.min_p),
+                "--jinja",
+            ]
+            logger.info("Starting llama-server: %s", " ".join(cmd))
+            self._server_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            deadline = time.time() + 45.0
+            while time.time() < deadline:
+                ok, _ = self.health_check()
+                if ok:
+                    return
+                time.sleep(0.5)
+            raise RuntimeError("Timed out waiting for auto-started llama-server to become healthy.")
 
     def _init_local_llama(self) -> Any:
         if self._local_llm is not None:
@@ -211,24 +229,35 @@ class LLMClient:
         tool_choice: str | dict[str, Any] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> ChatResponse:
-        """Run a chat completion with optional OpenAI-style tool calling via llama.cpp."""
+        """Run a chat completion with optional OpenAI-style tool calling or JSON schema via llama.cpp."""
         temp = self.config.temperature if temperature is None else temperature
         max_tok = self.config.max_tokens if max_tokens is None else max_tokens
 
         if self.config.backend == "llama-cpp-python":
-            llm = self._init_local_llama()
-            kwargs: dict[str, Any] = {
-                "messages": messages,
-                "temperature": temp,
-                "max_tokens": max_tok,
-                "min_p": self.config.min_p,
-            }
-            if tools:
-                kwargs["tools"] = tools
-                kwargs["tool_choice"] = tool_choice or "auto"
-            raw = llm.create_chat_completion(**kwargs)
-            return self._parse_openai_response(raw)
+            with self._lock:
+                llm = self._init_local_llama()
+                kwargs: dict[str, Any] = {
+                    "messages": messages,
+                    "temperature": temp,
+                    "max_tokens": max_tok,
+                    "min_p": self.config.min_p,
+                }
+                if tools:
+                    kwargs["tools"] = tools
+                    kwargs["tool_choice"] = tool_choice or "auto"
+                if response_format and self._response_format_supported:
+                    kwargs["response_format"] = response_format
+                try:
+                    raw = llm.create_chat_completion(**kwargs)
+                except (TypeError, ValueError):
+                    if "response_format" not in kwargs:
+                        raise
+                    self._response_format_supported = False
+                    kwargs.pop("response_format", None)
+                    raw = llm.create_chat_completion(**kwargs)
+                return self._parse_openai_response(raw)
 
         self.ensure_server_running()
         payload: dict[str, Any] = {
@@ -241,6 +270,9 @@ class LLMClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice or "auto"
+        use_rf = bool(response_format and self._response_format_supported)
+        if use_rf:
+            payload["response_format"] = response_format
 
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
@@ -248,6 +280,14 @@ class LLMClient:
 
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
         resp = self._http.post(url, json=payload, headers=headers)
+        if use_rf and resp.status_code in (400, 422):
+            logger.debug(
+                "LLM server rejected response_format (HTTP %s); retrying without schema constraint.",
+                resp.status_code,
+            )
+            self._response_format_supported = False
+            payload.pop("response_format", None)
+            resp = self._http.post(url, json=payload, headers=headers)
         resp.raise_for_status()
         return self._parse_openai_response(resp.json())
 

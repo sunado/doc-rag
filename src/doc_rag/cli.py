@@ -135,6 +135,11 @@ def cmd_index(
     force: bool = typer.Option(False, "--force", "-f", help="Force re-converting and re-indexing all files."),
     no_ocr: bool = typer.Option(False, "--no-ocr", help="Skip PaddleOCR image parsing."),
     no_llm_kg: bool = typer.Option(False, "--no-llm-kg", help="Use fast local heuristic KG extraction instead of LLM."),
+    kg_workers: Optional[int] = typer.Option(
+        None,
+        "--kg-workers",
+        help="Parallel LLM workers for KG extraction (default: auto, 4 on cuda / 1 on cpu).",
+    ),
 ) -> None:
     """Index a document folder: creates sibling `.temp` & `.data` (SQLite DB, hashes.json, README, LICENSE)."""
     cfg = _load_cfg(config, target_folder=folder, data_dir=data_dir, db_path=db, temp_dir=temp_dir, device=device)
@@ -142,6 +147,8 @@ def cmd_index(
         cfg.ocr.enabled = False
     if no_llm_kg:
         cfg.indexing.extract_kg_with_llm = False
+    if kg_workers is not None:
+        cfg.indexing.kg_concurrency = max(1, kg_workers)
 
     with DocumentIndexer(cfg) as indexer:
         summary = indexer.index_folder(
@@ -345,6 +352,11 @@ def cmd_check(
     force: bool = typer.Option(False, "--force", "-f", help="Estimate as if re-indexing all files (--force)."),
     no_ocr: bool = typer.Option(False, "--no-ocr", help="Estimate without PaddleOCR image parsing."),
     no_llm_kg: bool = typer.Option(False, "--no-llm-kg", help="Estimate using fast local heuristic KG extraction."),
+    kg_workers: Optional[int] = typer.Option(
+        None,
+        "--kg-workers",
+        help="Override parallel KG LLM workers for estimation.",
+    ),
     probe: bool = typer.Option(
         True,
         "--probe/--no-probe",
@@ -359,6 +371,8 @@ def cmd_check(
         cfg.ocr.enabled = False
     if no_llm_kg:
         cfg.indexing.extract_kg_with_llm = False
+    if kg_workers is not None:
+        cfg.indexing.kg_concurrency = max(1, kg_workers)
 
     try:
         estimate = estimate_index_time(
@@ -390,6 +404,11 @@ def cmd_update(
     keep_deleted: bool = typer.Option(False, "--keep-deleted", help="Do not prune deleted files from KG."),
     no_ocr: bool = typer.Option(False, "--no-ocr", help="Skip PaddleOCR image parsing."),
     no_llm_kg: bool = typer.Option(False, "--no-llm-kg", help="Use fast heuristic KG extraction."),
+    kg_workers: Optional[int] = typer.Option(
+        None,
+        "--kg-workers",
+        help="Parallel LLM workers for KG extraction (default: auto, 4 on cuda / 1 on cpu).",
+    ),
 ) -> None:
     """Update KG incrementally: check SHA-256 hashes -> re-convert & re-index changed files -> prune deleted."""
     cfg = _load_cfg(config, target_folder=folder, data_dir=data_dir, db_path=db, temp_dir=temp_dir, device=device)
@@ -397,6 +416,8 @@ def cmd_update(
         cfg.ocr.enabled = False
     if no_llm_kg:
         cfg.indexing.extract_kg_with_llm = False
+    if kg_workers is not None:
+        cfg.indexing.kg_concurrency = max(1, kg_workers)
 
     with DocumentIndexer(cfg) as indexer:
         summary = indexer.update_folder(
@@ -824,6 +845,17 @@ extract_pdf_embedded_images = false
 chunk_size = 1000
 chunk_overlap = 150
 extract_kg_with_llm = true
+max_entities_per_chunk = 12
+kg_batch_chars = 3200
+kg_batch_max_chunks = 4
+kg_compact_schema = true
+kg_use_json_schema = true
+kg_max_tokens = 384
+kg_smart_routing = true
+kg_min_chunk_chars = 140
+kg_skip_tables = true
+kg_cache_enabled = true
+kg_concurrency = 0
 
 [search]
 top_k = 8

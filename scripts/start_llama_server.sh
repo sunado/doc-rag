@@ -11,7 +11,9 @@ set -euo pipefail
 #   ./scripts/start_llama_server.sh [cpu|cuda|vulkan] [--background]
 #
 # Environment overrides:
-#   HOST=127.0.0.1  PORT=9992  CTX_SIZE=8192  NGL=99(gpu)/0(cpu)
+#   HOST=127.0.0.1  PORT=9992  CTX_SIZE=16384(gpu)/8192(cpu)  NGL=99(gpu)/0(cpu)
+#   PARALLEL=4(gpu)/1(cpu)  FLASH_ATTN=on  CACHE_TYPE_K=q8_0(gpu)/q4_0(cpu)  CACHE_TYPE_V=q8_0(gpu)/q4_0(cpu)
+#   CUDA_VERSION=13
 #   MODEL_REPO=openbmb/MiniCPM5-2B-GGUF  MODEL_FILE=MiniCPM5-2B-Q4_K_M.gguf
 #   LLAMA_DIR=./.tools/llama.cpp  MODEL_DIR=./models  BACKGROUND=0
 
@@ -49,7 +51,19 @@ done
 
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-9992}"
-CTX_SIZE="${CTX_SIZE:-8192}"
+if [ "$MODE" = "cuda" ] || [ "$MODE" = "vulkan" ]; then
+  PARALLEL="${PARALLEL:-4}"
+  CTX_SIZE="${CTX_SIZE:-16384}"
+  CACHE_TYPE_K="${CACHE_TYPE_K:-q8_0}"
+  CACHE_TYPE_V="${CACHE_TYPE_V:-q8_0}"
+else
+  PARALLEL="${PARALLEL:-1}"
+  CTX_SIZE="${CTX_SIZE:-8192}"
+  CACHE_TYPE_K="${CACHE_TYPE_K:-q4_0}"
+  CACHE_TYPE_V="${CACHE_TYPE_V:-q4_0}"
+fi
+FLASH_ATTN="${FLASH_ATTN:-on}"
+CUDA_VERSION="${CUDA_VERSION:-13}"
 MODEL_DIR="${MODEL_DIR:-$PROJECT_ROOT/models}"
 MODEL_REPO="${MODEL_REPO:-openbmb/MiniCPM5-2B-GGUF}"
 MODEL_FILE="${MODEL_FILE:-MiniCPM5-2B-Q4_K_M.gguf}"
@@ -89,8 +103,24 @@ binary_matches_mode() {
       return 1
       ;;
     cuda)
-      compgen -G "$bin_dir/libggml-cuda.so*" >/dev/null 2>&1 && return 0
-      return 1
+      if ! compgen -G "$bin_dir/libggml-cuda.so*" >/dev/null 2>&1; then
+        return 1
+      fi
+      local cuda_so
+      cuda_so="$(compgen -G "$bin_dir/libggml-cuda.so*" | head -n 1 || true)"
+      if [ -n "$cuda_so" ] && command -v ldd >/dev/null 2>&1; then
+        local ldd_out
+        ldd_out="$(ldd "$cuda_so" 2>/dev/null || true)"
+        if echo "$ldd_out" | grep -qE "(libcudart|libcublas)\.so\."; then
+          echo "$ldd_out" | grep -qE "(libcudart|libcublas)\.so\.${CUDA_VERSION}(\b|$)" && return 0
+          return 1
+        fi
+      fi
+      if [ -f "$(dirname "$bin_dir")/.cuda-version" ]; then
+        [ "$(cat "$(dirname "$bin_dir")/.cuda-version")" = "$CUDA_VERSION" ] && return 0
+        return 1
+      fi
+      return 0
       ;;
     *)
       return 0
@@ -166,11 +196,12 @@ download_llama_server() {
     -o "$release_json_file" \
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
 
-  asset_lines="$("$py_bin" - "$MODE" "$release_json_file" <<'PYEOF'
-import json, platform, sys
+  asset_lines="$("$py_bin" - "$MODE" "$release_json_file" "$CUDA_VERSION" <<'PYEOF'
+import json, platform, re, sys
 
 mode = sys.argv[1].lower()
 release_path = sys.argv[2]
+cuda_ver = sys.argv[3].strip()
 machine = platform.machine().lower()
 arch = "arm64" if machine in ("aarch64", "arm64") else "x64"
 
@@ -180,6 +211,12 @@ if isinstance(releases, dict):
     releases = [releases]
 
 accel_tags = ("cuda", "vulkan", "rocm", "sycl", "opencl", "kompute", "openvino", "zdnn")
+
+def cuda_version_tuple(name):
+    m = re.search(r"cuda-(\d+)(?:\.(\d+))?", name.lower())
+    if not m:
+        return (0, 0)
+    return (int(m.group(1)), int(m.group(2) or 0))
 
 def pick_from_release(assets):
     ubuntu_bins = [
@@ -193,8 +230,15 @@ def pick_from_release(assets):
         cuda_bins = [a for a in ubuntu_bins if "-cuda-" in a["name"].lower()]
         if not cuda_bins:
             return []
-        # Prefer CUDA 12.x if present (broadest driver compatibility), else newest
-        cuda_bins.sort(key=lambda a: (0 if "cuda-12" in a["name"].lower() else 1, a["name"]))
+        # Prefer configured CUDA major version (default CUDA 13.x), newest minor first
+        preferred_tag = f"cuda-{cuda_ver}"
+        cuda_bins.sort(
+            key=lambda a: (
+                0 if preferred_tag in a["name"].lower() else 1,
+                tuple(-x for x in cuda_version_tuple(a["name"])),
+                a["name"],
+            )
+        )
         chosen = cuda_bins[0]
         # Also locate matching cudart runtime archive if available
         suffix = chosen["name"].split("bin-ubuntu-", 1)[1]
@@ -231,6 +275,10 @@ PYEOF
   rm -f "$release_json_file"
   trap - RETURN
 
+  if [ "$MODE" = "cuda" ]; then
+    rm -rf "$target_dir"/llama-* "$target_dir"/cudart-*
+  fi
+
   while IFS=$'\t' read -r asset_name asset_url; do
     [ -z "$asset_name" ] && continue
     local archive_path="$target_dir/$asset_name"
@@ -250,6 +298,10 @@ PYEOF
     fi
     rm -f "$archive_path"
   done <<< "$asset_lines"
+
+  if [ "$MODE" = "cuda" ]; then
+    printf '%s\n' "$CUDA_VERSION" >"$target_dir/.cuda-version"
+  fi
 }
 
 download_gguf_model() {
@@ -301,7 +353,13 @@ else
 fi
 
 LLAMA_BIN_DIR="$(dirname "$LLAMA_BIN")"
-export LD_LIBRARY_PATH="${LLAMA_BIN_DIR}:${LD_LIBRARY_PATH:-}"
+EXTRA_LIB_DIRS="$LLAMA_BIN_DIR"
+if [ "$MODE" = "cuda" ]; then
+  while IFS= read -r cudart_dir; do
+    [ -n "$cudart_dir" ] && EXTRA_LIB_DIRS="${EXTRA_LIB_DIRS}:${cudart_dir}"
+  done < <(find "$LLAMA_DIR/$MODE" "$(dirname "$LLAMA_BIN_DIR")" -maxdepth 2 -type d -name 'cudart-*' 2>/dev/null | sort -u || true)
+fi
+export LD_LIBRARY_PATH="${EXTRA_LIB_DIRS}:${LD_LIBRARY_PATH:-}"
 
 CMD=(
   "$LLAMA_BIN"
@@ -310,6 +368,11 @@ CMD=(
   --port "$PORT"
   -c "$CTX_SIZE"
   -ngl "$NGL"
+  -np "$PARALLEL"
+  -fa "$FLASH_ATTN"
+  -ctk "$CACHE_TYPE_K"
+  -ctv "$CACHE_TYPE_V"
+  --cache-prompt
   --min-p 0.0
   --jinja
   --embedding
@@ -317,7 +380,7 @@ CMD=(
 
 if [ "$BACKGROUND" = "1" ]; then
   mkdir -p "$(dirname "$LOG_FILE")"
-  echo "[start_llama_server] Starting llama-server in background ($MODE, -ngl $NGL) on http://${HOST}:${PORT} ..."
+  echo "[start_llama_server] Starting llama-server in background ($MODE, -ngl $NGL, -np $PARALLEL, -fa $FLASH_ATTN, -ctk $CACHE_TYPE_K, -ctv $CACHE_TYPE_V) on http://${HOST}:${PORT} ..."
   nohup "${CMD[@]}" >"$LOG_FILE" 2>&1 &
   SERVER_PID=$!
   echo "$SERVER_PID" >"$PID_FILE"
@@ -337,6 +400,6 @@ if [ "$BACKGROUND" = "1" ]; then
   echo "Warning: llama-server (PID $SERVER_PID) is still warming up. Check log: $LOG_FILE"
   exit 0
 else
-  echo "[start_llama_server] Starting llama-server ($MODE, -ngl $NGL) on http://${HOST}:${PORT} ..."
+  echo "[start_llama_server] Starting llama-server ($MODE, -ngl $NGL, -np $PARALLEL, -fa $FLASH_ATTN, -ctk $CACHE_TYPE_K, -ctv $CACHE_TYPE_V) on http://${HOST}:${PORT} ..."
   exec "${CMD[@]}"
 fi

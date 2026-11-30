@@ -34,7 +34,9 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"
 
 # Average token budgets per LLM operation based on Doc-RAG's actual prompts in extractor.py & tools.py
 _KG_PROMPT_TOKENS_BASE = 110.0
+_KG_PROMPT_TOKENS_BASE_COMPACT = 85.0
 _KG_COMPLETION_TOKENS_AVG = 220.0
+_KG_COMPLETION_TOKENS_COMPACT = 115.0
 _OCR_TOOL_PROMPT_TOKENS = 900.0  # Round 1 (~250) + Round 2 (~650)
 _OCR_TOOL_COMPLETION_TOKENS = 260.0  # Tool JSON (~40) + cleaned Markdown (~220)
 _CHARS_PER_TOKEN = 4.0
@@ -755,12 +757,86 @@ def _estimate_kg_per_chunk_seconds(
 ) -> float:
     if not config.indexing.extract_kg_with_llm:
         return 0.002
-    prompt_tokens = _KG_PROMPT_TOKENS_BASE + (min(avg_chunk_chars, 2500.0) / _CHARS_PER_TOKEN)
+    compact = config.indexing.kg_compact_schema
+    prompt_base = _KG_PROMPT_TOKENS_BASE_COMPACT if compact else _KG_PROMPT_TOKENS_BASE
+    comp_avg = _KG_COMPLETION_TOKENS_COMPACT if compact else _KG_COMPLETION_TOKENS_AVG
+    prompt_tokens = prompt_base + (min(avg_chunk_chars, 2500.0) / _CHARS_PER_TOKEN)
     return (
         (prompt_tokens / max(1.0, profile.prompt_tokens_per_sec))
-        + (_KG_COMPLETION_TOKENS_AVG / max(1.0, profile.gen_tokens_per_sec))
+        + (comp_avg / max(1.0, profile.gen_tokens_per_sec))
         + 0.05
     )
+
+
+def _estimate_file_kg_seconds(
+    profile: RuntimeProfile,
+    config: AppConfig,
+    estimated_chunks: int,
+    avg_chunk_chars: float,
+    file_ext: str,
+) -> float:
+    """Estimate file KG extraction duration accounting for batching, compact schema,
+    smart heuristic routing, and parallel LLM slots."""
+    if estimated_chunks <= 0:
+        return 0.0
+    idx_cfg = config.indexing
+    if not idx_cfg.extract_kg_with_llm:
+        return estimated_chunks * 0.002
+
+    # Optimization 3: smart routing bypasses LLM for very short or table-dominant chunks
+    llm_chunks = estimated_chunks
+    if idx_cfg.kg_smart_routing:
+        if avg_chunk_chars < idx_cfg.kg_min_chunk_chars:
+            llm_chunks = 0
+        elif idx_cfg.kg_skip_tables and file_ext in {".xlsx", ".xls"}:
+            llm_chunks = round(estimated_chunks * 0.15)
+
+    heuristic_chunks = max(0, estimated_chunks - llm_chunks)
+    heuristic_sec = heuristic_chunks * 0.002
+    if llm_chunks <= 0:
+        return heuristic_sec
+
+    # Optimization 1: batching adjacent chunks into one KG LLM call
+    avg_net_chars = max(140.0, avg_chunk_chars - (idx_cfg.chunk_overlap * 0.5))
+    if idx_cfg.kg_batch_chars > 0 and idx_cfg.kg_batch_max_chunks > 1:
+        chunks_per_batch = min(
+            float(idx_cfg.kg_batch_max_chunks),
+            max(1.0, float(idx_cfg.kg_batch_chars) / avg_net_chars),
+        )
+        llm_batches = max(1, math.ceil(llm_chunks / chunks_per_batch))
+        actual_chunks_per_batch = llm_chunks / llm_batches
+        batch_input_chars = min(float(idx_cfg.kg_batch_chars), avg_net_chars * actual_chunks_per_batch)
+    else:
+        llm_batches = llm_chunks
+        actual_chunks_per_batch = 1.0
+        batch_input_chars = min(2500.0, avg_chunk_chars)
+
+    # Optimization 2: compact schema reduces generated output tokens substantially
+    compact = idx_cfg.kg_compact_schema
+    prompt_base = _KG_PROMPT_TOKENS_BASE_COMPACT if compact else _KG_PROMPT_TOKENS_BASE
+    comp_base = _KG_COMPLETION_TOKENS_COMPACT if compact else _KG_COMPLETION_TOKENS_AVG
+    comp_tokens = comp_base * (1.0 + 0.18 * max(0.0, actual_chunks_per_batch - 1.0))
+    if compact:
+        comp_tokens = min(comp_tokens, float(idx_cfg.kg_max_tokens) * 0.85)
+
+    prompt_tokens = prompt_base + (batch_input_chars / _CHARS_PER_TOKEN)
+    per_batch_sec = (
+        (prompt_tokens / max(1.0, profile.prompt_tokens_per_sec))
+        + (comp_tokens / max(1.0, profile.gen_tokens_per_sec))
+        + 0.05
+    )
+    total_llm_sec = llm_batches * per_batch_sec
+
+    # Optimization 4: parallel continuous batching speedup (primarily on GPU)
+    workers = idx_cfg.effective_kg_concurrency(config.llm)
+    if workers > 1 and llm_batches > 1:
+        if config.llm.device == "cuda":
+            speedup = min(float(llm_batches), 1.0 + 0.55 * (workers - 1))
+        else:
+            speedup = min(float(llm_batches), 1.0 + 0.10 * min(workers - 1, 2))
+        total_llm_sec /= speedup
+
+    return heuristic_sec + total_llm_sec
 
 
 def estimate_index_time(
@@ -889,8 +965,12 @@ def estimate_index_time(
             if fe.text_chars > 0
             else float(config.indexing.chunk_size) * 0.75
         )
-        fe.kg_seconds = fe.estimated_chunks * _estimate_kg_per_chunk_seconds(
-            profile, config, avg_chunk_chars=max(200.0, avg_chunk_chars)
+        fe.kg_seconds = _estimate_file_kg_seconds(
+            profile=profile,
+            config=config,
+            estimated_chunks=fe.estimated_chunks,
+            avg_chunk_chars=max(40.0, avg_chunk_chars),
+            file_ext=fe.file_ext,
         )
         # Indexer embeds chunks + unique entities (~2.5 unique entities per chunk on average)
         embed_inputs = fe.estimated_chunks * 3.0

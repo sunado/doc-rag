@@ -6,11 +6,11 @@ Cross-platform (**Windows & Linux**, **CPU-only or CUDA**) local-first CLI toolk
 
 - **Local-First Setup**: Everything stays inside this folder (`.venv/`, `.tools/uv/`, `.tools/llama.cpp/`, `models/`). Run setup once, then add `doc_rag` to your `PATH` manually to call it from anywhere.
 - **Standard `llama.cpp` LLM Backend (Default Port `9992`)**: [scripts/start_llama_server.sh](scripts/start_llama_server.sh) (Linux) and [scripts/start_llama_server.ps1](scripts/start_llama_server.ps1) (Windows) automatically download `llama-server`, download **MiniCPM5 4-bit GGUF** (`openbmb/MiniCPM5-2B-GGUF` / `MiniCPM5-2B-Q4_K_M.gguf`), and start the server on port **`9992`** if it is not already running.
-- **PaddleOCR via LLM Tool Calls**: Extracts embedded images (and scanned PDF pages) to `.temp/assets/` and has the LLM invoke `ocr_parse_image` (PaddleOCR / PP-StructureV3) via OpenAI tool calls to parse images and tables into clean **GitHub-Flavored Markdown tables**.
+- **Fast CPU-First OCR via LLM Tool Calls (RapidOCR ONNX Runtime)**: Extracts embedded images (and scanned PDF pages) to `.temp/assets/` and has the LLM invoke `ocr_parse_image` (backed by **RapidOCR** running PP-OCRv6 ONNX models — fast setup & ~5–15× faster CPU inference with strong accuracy, or optional `paddleocr`) via OpenAI tool calls to parse images and tables into clean **GitHub-Flavored Markdown tables**.
 - **Sibling `.temp` and `.data` Output Layout**: When you run `doc_rag index <target_folder>` (or `update`), `doc_rag` creates `.temp/` and `.data/` at the **same level** as `<target_folder>`:
   ```text
   parent_dir/
-  ├── <target_folder>/         # Your doc, docx, pdf, xlsx, txt, md files
+  ├── <target_folder>/         # Your doc, docx, pdf, xlsx, xls, ppt, pptx, txt, md files
   ├── .temp/                   # Converted Markdown + extracted image assets
   └── .data/                   # Indexed results
       ├── knowledge_graph.db   # SQLite + sqlite-vec Knowledge Graph & FTS5 DB
@@ -31,8 +31,9 @@ Cross-platform (**Windows & Linux**, **CPU-only or CUDA**) local-first CLI toolk
 ### Linux
 
 ```bash
-# Install local uv, .venv dependencies, PaddleOCR, and pre-download PaddleOCR models
+# Install local uv, .venv dependencies, and fast RapidOCR (ONNX Runtime)
 ./scripts/setup_rag.sh cpu    # or: ./scripts/setup_rag.sh cuda
+# Optional: set OCR_ENGINE=paddleocr ./scripts/setup_rag.sh cpu to use PaddleOCR instead
 
 # Manually add doc_rag to your PATH (add this line to ~/.bashrc or ~/.zshrc)
 export PATH="/path/to/doc_rag:/path/to/doc_rag/scripts:$PATH"
@@ -74,6 +75,9 @@ Automatically downloads `llama-server` (into `.tools/llama.cpp/`), downloads `Mi
 ```bash
 # Check environment (sqlite-vec, llama-server on port 9992, CUDA, PaddleOCR)
 doc_rag doctor
+
+# Estimate indexing time before running `index` (read-only; supports --device, --no-ocr, --no-llm-kg, --force, --json)
+doc_rag check /path/to/my_docs
 
 # Index a document folder (creates sibling .temp/ and .data/ next to my_docs)
 doc_rag index /path/to/my_docs

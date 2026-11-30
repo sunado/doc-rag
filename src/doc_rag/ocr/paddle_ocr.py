@@ -205,18 +205,85 @@ def ocr_boxes_to_markdown(
     return ("\n".join(md_lines), True)
 
 
+_RAPIDOCR_LANG_MAP = {
+    "ja": "japan",
+    "jp": "japan",
+    "japan": "japan",
+    "ko": "korean",
+    "korean": "korean",
+    "ar": "arabic",
+    "arabic": "arabic",
+    "ru": "cyrillic",
+    "cyrillic": "cyrillic",
+    "hi": "devanagari",
+    "devanagari": "devanagari",
+    "latin": "latin",
+    "fr": "latin",
+    "de": "latin",
+    "es": "latin",
+    "it": "latin",
+    "pt": "latin",
+    "vi": "latin",
+    "th": "th",
+    "el": "el",
+    "cht": "chinese_cht",
+    "chinese_cht": "chinese_cht",
+}
+
+
 class PaddleOCRService:
-    """Lazy-loading PaddleOCR wrapper supporting PP-StructureV3 (3.x), PPStructure (2.x), and PaddleOCR."""
+    """Lazy-loading OCR wrapper supporting fast RapidOCR (ONNX Runtime, default) and PaddleOCR."""
 
     def __init__(self, config: OCRConfig | None = None) -> None:
         self.config = config or OCRConfig()
         self._engine: Any = None
         self._engine_kind: str | None = None
 
-    def _init_engine(self) -> None:
-        if self._engine is not None:
-            return
+    def _init_rapidocr(self) -> bool:
+        """Initialize RapidOCR (ONNX Runtime PP-OCR models) for fast CPU/CUDA inference."""
+        use_gpu = self.config.device == "cuda"
+        lang_key = (self.config.lang or "en").strip().lower()
+        rapid_lang = _RAPIDOCR_LANG_MAP.get(lang_key)
 
+        try:
+            from rapidocr import RapidOCR  # type: ignore[import-not-found]
+
+            params: dict[str, Any] = {
+                "Global.log_level": "warning",
+                "Global.use_cls": True,
+                "EngineConfig.onnxruntime.use_cuda": use_gpu,
+            }
+            if rapid_lang:
+                params["Rec.lang_type"] = rapid_lang
+
+            try:
+                self._engine = RapidOCR(params=params)
+            except Exception as exc:
+                if use_gpu:
+                    logger.warning("RapidOCR CUDA init failed (%s); falling back to CPU ONNX Runtime.", exc)
+                    params["EngineConfig.onnxruntime.use_cuda"] = False
+                    self._engine = RapidOCR(params=params)
+                else:
+                    raise
+            self._engine_kind = "rapidocr"
+            logger.info("Initialized RapidOCR (ONNX Runtime) on %s", "cuda" if use_gpu else "cpu")
+            return True
+        except ImportError:
+            pass
+
+        # Fallback for legacy `rapidocr-onnxruntime` package
+        try:
+            from rapidocr_onnxruntime import RapidOCR as LegacyRapidOCR  # type: ignore[import-not-found]
+
+            self._engine = LegacyRapidOCR()
+            self._engine_kind = "rapidocr_legacy"
+            logger.info("Initialized legacy rapidocr-onnxruntime")
+            return True
+        except ImportError:
+            return False
+
+    def _init_paddleocr(self) -> bool:
+        """Initialize PaddleOCR (PP-StructureV3 / PPStructure / PaddleOCR)."""
         use_gpu = self.config.device == "cuda"
         device_str = "gpu" if use_gpu else "cpu"
 
@@ -228,12 +295,8 @@ class PaddleOCRService:
 
         try:
             import paddleocr  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError(
-                "PaddleOCR is not installed. Install it with:\n"
-                "  CPU:  pip install paddlepaddle paddleocr\n"
-                "  CUDA: install paddlepaddle-gpu matching your CUDA version, then `pip install paddleocr`"
-            ) from exc
+        except ImportError:
+            return False
 
         # 1) Try PP-StructureV3 (PaddleOCR 3.x) — best for tables -> Markdown
         if self.config.use_structure_v3 and hasattr(paddleocr, "PPStructureV3"):
@@ -254,7 +317,7 @@ class PaddleOCRService:
                     self._engine = paddleocr.PPStructureV3(**v3_kwargs)
                 self._engine_kind = "pp_structure_v3"
                 logger.info("Initialized PaddleOCR PPStructureV3 on %s", device_str)
-                return
+                return True
             except Exception as exc:  # pragma: no cover - runtime env dependent
                 logger.warning("PPStructureV3 init failed (%s); falling back to PaddleOCR.", exc)
 
@@ -271,7 +334,7 @@ class PaddleOCRService:
                 )
                 self._engine_kind = "pp_structure_v2"
                 logger.info("Initialized PaddleOCR PPStructure (v2) on %s", device_str)
-                return
+                return True
             except Exception as exc:  # pragma: no cover
                 logger.warning("PPStructure v2 init failed (%s); falling back to PaddleOCR.", exc)
 
@@ -295,19 +358,97 @@ class PaddleOCRService:
             )
             self._engine_kind = "paddleocr_v2"
         logger.info("Initialized %s on %s", self._engine_kind, device_str)
+        return True
+
+    def _init_engine(self) -> None:
+        if self._engine is not None:
+            return
+
+        pref = (self.config.engine or "rapidocr").strip().lower()
+        if pref == "rapidocr":
+            if self._init_rapidocr():
+                return
+            raise RuntimeError(
+                "RapidOCR is not installed. Install fast CPU OCR with:\n"
+                "  pip install rapidocr onnxruntime\n"
+                "Or switch `ocr.engine = 'paddleocr'` in doc_rag.toml."
+            )
+
+        if pref == "paddleocr":
+            if self._init_paddleocr():
+                return
+            raise RuntimeError(
+                "PaddleOCR is not installed. Install it with:\n"
+                "  CPU:  pip install paddlepaddle paddleocr\n"
+                "  CUDA: install paddlepaddle-gpu matching your CUDA version, then `pip install paddleocr`\n"
+                "Or switch `ocr.engine = 'rapidocr'` for fast CPU ONNX OCR."
+            )
+
+        # `auto`: prefer fast RapidOCR (ONNX Runtime), fall back to PaddleOCR
+        if self._init_rapidocr() or self._init_paddleocr():
+            return
+        raise RuntimeError(
+            "No OCR engine is installed. Install fast CPU OCR (recommended) with:\n"
+            "  pip install rapidocr onnxruntime\n"
+            "Or install PaddleOCR with:\n"
+            "  pip install paddlepaddle paddleocr"
+        )
 
     def parse_image_to_markdown(
         self,
         image_path: str | Path,
         prefer_markdown_table: bool = True,
     ) -> dict[str, Any]:
-        """Parse an image with PaddleOCR and return structured Markdown (with GFM tables)."""
+        """Parse an image with RapidOCR or PaddleOCR and return structured Markdown (with GFM tables)."""
         path = Path(image_path).expanduser().resolve()
         if not path.exists():
             raise FileNotFoundError(f"Image file not found: {path}")
 
         self._init_engine()
         assert self._engine is not None
+
+        if self._engine_kind == "rapidocr":
+            res = self._engine(str(path))
+            detections: list[tuple[list[list[float]], str, float]] = []
+            boxes = getattr(res, "boxes", None)
+            txts = getattr(res, "txts", None) or ()
+            scores = getattr(res, "scores", None)
+            if boxes is not None and len(txts) > 0:
+                score_list = list(scores) if scores is not None else [1.0] * len(txts)
+                for poly, text, score in zip(boxes, txts, score_list):
+                    box = [[float(pt[0]), float(pt[1])] for pt in poly]
+                    detections.append((box, str(text), float(score)))
+            md, has_table = ocr_boxes_to_markdown(
+                detections,
+                prefer_markdown_table=prefer_markdown_table,
+            )
+            return {
+                "image_path": str(path),
+                "engine": self._engine_kind,
+                "has_table": has_table,
+                "markdown": md,
+            }
+
+        if self._engine_kind == "rapidocr_legacy":
+            raw_res, _elapse = self._engine(str(path))
+            detections = []
+            for item in raw_res or []:
+                if not item or len(item) < 2:
+                    continue
+                box = [[float(pt[0]), float(pt[1])] for pt in item[0]]
+                txt = str(item[1])
+                score = float(item[2]) if len(item) > 2 else 1.0
+                detections.append((box, txt, score))
+            md, has_table = ocr_boxes_to_markdown(
+                detections,
+                prefer_markdown_table=prefer_markdown_table,
+            )
+            return {
+                "image_path": str(path),
+                "engine": self._engine_kind,
+                "has_table": has_table,
+                "markdown": md,
+            }
 
         if self._engine_kind == "pp_structure_v3":
             output = self._engine.predict(input=str(path))

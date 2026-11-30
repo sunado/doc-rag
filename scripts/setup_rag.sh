@@ -4,17 +4,19 @@ set -euo pipefail
 # Local-first setup script for doc-rag:
 #   1. Ensures `uv` is available (installs locally into ./.tools/uv if missing)
 #   2. Creates local ./.venv and installs doc-rag + dependencies
-#   3. Installs PaddleOCR (CPU or CUDA) and pre-downloads PaddleOCR models locally
+#   3. Installs OCR engine (default: RapidOCR on ONNX Runtime — fast on CPU & tiny setup;
+#      set OCR_ENGINE=paddleocr to install full PaddleOCR / PP-StructureV3 instead)
 #   4. Sets executable permissions on helper scripts and creates default doc_rag.toml (port 9992)
 #
 # Usage:
 #   ./scripts/setup_rag.sh [cpu|cuda]
 #
 # Optional env vars:
-#   SKIP_OCR=1             Skip installing PaddleOCR packages
-#   SKIP_OCR_DOWNLOAD=1    Skip pre-downloading PaddleOCR model weights
-#   OCR_LANG=en            Default PaddleOCR language (default: en)
-#   PADDLE_CUDA_INDEX_URL  Custom PaddlePaddle GPU wheel index URL for CUDA mode
+#   OCR_ENGINE=rapidocr    OCR engine: rapidocr (default, fast CPU ONNX) or paddleocr
+#   SKIP_OCR=1             Skip installing OCR packages
+#   SKIP_OCR_DOWNLOAD=1    Skip warming up / pre-downloading OCR model weights
+#   OCR_LANG=en            Default OCR language (default: en)
+#   PADDLE_CUDA_INDEX_URL  Custom PaddlePaddle GPU wheel index URL when OCR_ENGINE=paddleocr in CUDA mode
 
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
@@ -25,6 +27,7 @@ if [[ "$MODE" != "cpu" && "$MODE" != "cuda" ]]; then
   exit 1
 fi
 
+OCR_ENGINE="${OCR_ENGINE:-rapidocr}"
 SKIP_OCR="${SKIP_OCR:-0}"
 SKIP_OCR_DOWNLOAD="${SKIP_OCR_DOWNLOAD:-0}"
 OCR_LANG="${OCR_LANG:-en}"
@@ -68,33 +71,31 @@ fi
 echo "[setup_rag] Installing doc-rag core packages into .venv ..."
 "$UV_BIN" pip install --python "$VENV_DIR/bin/python" -e ".[dev]"
 
-# 3. Install PaddleOCR (CPU or CUDA)
+# 3. Install OCR engine (default: fast RapidOCR on ONNX Runtime; opt-in: OCR_ENGINE=paddleocr)
 if [ "$SKIP_OCR" != "1" ]; then
-  if [ "$MODE" = "cuda" ]; then
-    echo "[setup_rag] Installing PaddleOCR (CUDA mode)..."
-    if [ -n "${PADDLE_CUDA_INDEX_URL:-}" ]; then
-      "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddlepaddle-gpu --extra-index-url "$PADDLE_CUDA_INDEX_URL"
+  if [ "$OCR_ENGINE" = "paddleocr" ]; then
+    if [ "$MODE" = "cuda" ]; then
+      echo "[setup_rag] Installing PaddleOCR (CUDA mode)..."
+      if [ -n "${PADDLE_CUDA_INDEX_URL:-}" ]; then
+        "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddlepaddle-gpu --extra-index-url "$PADDLE_CUDA_INDEX_URL"
+      else
+        "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddlepaddle-gpu \
+          --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/ || {
+            echo "[setup_rag] Warning: paddlepaddle-gpu wheel failed for default CUDA index; installing CPU paddlepaddle fallback." >&2
+            "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddlepaddle
+          }
+      fi
+      "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddleocr
     else
-      # Default official PaddlePaddle CUDA 12.6 index; override via PADDLE_CUDA_INDEX_URL for other CUDA versions
-      "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddlepaddle-gpu \
-        --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/ || {
-          echo "[setup_rag] Warning: paddlepaddle-gpu wheel failed for default CUDA index; installing CPU paddlepaddle fallback." >&2
-          "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddlepaddle
-        }
+      echo "[setup_rag] Installing PaddleOCR (CPU mode)..."
+      "$UV_BIN" pip install --python "$VENV_DIR/bin/python" -e ".[ocr-paddle-cpu]"
     fi
-    "$UV_BIN" pip install --python "$VENV_DIR/bin/python" paddleocr
-  else
-    echo "[setup_rag] Installing PaddleOCR (CPU mode)..."
-    "$UV_BIN" pip install --python "$VENV_DIR/bin/python" -e ".[ocr-cpu]"
-  fi
 
-  # 4. Pre-download PaddleOCR models so first `doc_rag index` run is instant/offline-ready
-  if [ "$SKIP_OCR_DOWNLOAD" != "1" ]; then
-    echo "[setup_rag] Downloading PaddleOCR models (device=$MODE, lang=$OCR_LANG)..."
-    # Disable oneDNN/MKLDNN on CPU to avoid PaddlePaddle 3.3.x PIR onednn_instruction.cc bug
-    PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT=0 \
-    FLAGS_use_mkldnn=0 \
-    "$VENV_DIR/bin/python" - "$MODE" "$OCR_LANG" <<'PYEOF'
+    if [ "$SKIP_OCR_DOWNLOAD" != "1" ]; then
+      echo "[setup_rag] Downloading PaddleOCR models (device=$MODE, lang=$OCR_LANG)..."
+      PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT=0 \
+      FLAGS_use_mkldnn=0 \
+      "$VENV_DIR/bin/python" - "$MODE" "$OCR_LANG" <<'PYEOF'
 import os, sys, tempfile
 from pathlib import Path
 
@@ -159,6 +160,40 @@ with tempfile.TemporaryDirectory() as tmp:
         ocr.ocr(str(img_path), cls=True)
     print("[setup_rag] PaddleOCR models downloaded successfully.")
 PYEOF
+    fi
+  else
+    if [ "$MODE" = "cuda" ]; then
+      echo "[setup_rag] Installing RapidOCR (CUDA ONNX Runtime mode)..."
+      "$UV_BIN" pip install --python "$VENV_DIR/bin/python" -e ".[ocr-cuda]" || {
+        echo "[setup_rag] Warning: onnxruntime-gpu install failed; falling back to CPU onnxruntime." >&2
+        "$UV_BIN" pip install --python "$VENV_DIR/bin/python" -e ".[ocr-cpu]"
+      }
+    else
+      echo "[setup_rag] Installing RapidOCR (fast CPU ONNX Runtime mode)..."
+      "$UV_BIN" pip install --python "$VENV_DIR/bin/python" -e ".[ocr-cpu]"
+    fi
+
+    if [ "$SKIP_OCR_DOWNLOAD" != "1" ]; then
+      echo "[setup_rag] Warming up RapidOCR ONNX models (device=$MODE, lang=$OCR_LANG)..."
+      "$VENV_DIR/bin/python" - "$MODE" "$OCR_LANG" <<'PYEOF'
+import sys, tempfile
+from pathlib import Path
+from PIL import Image, ImageDraw
+from doc_rag.config import OCRConfig
+from doc_rag.ocr import PaddleOCRService
+
+mode = sys.argv[1]
+lang = sys.argv[2]
+svc = PaddleOCRService(OCRConfig(engine="rapidocr", device=mode, lang=lang))
+with tempfile.TemporaryDirectory() as tmp:
+    img_path = Path(tmp) / "warmup.png"
+    img = Image.new("RGB", (320, 120), color=(255, 255, 255))
+    ImageDraw.Draw(img).text((20, 40), "doc-rag RapidOCR warmup", fill=(0, 0, 0))
+    img.save(img_path)
+    res = svc.parse_image_to_markdown(img_path)
+    print(f"[setup_rag] RapidOCR ready (engine={res['engine']}).")
+PYEOF
+    fi
   fi
 fi
 

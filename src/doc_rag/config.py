@@ -57,6 +57,7 @@ class EmbeddingConfig(BaseModel):
 
 class OCRConfig(BaseModel):
     enabled: bool = True
+    engine: Literal["rapidocr", "paddleocr", "auto"] = "rapidocr"
     device: Literal["cpu", "cuda"] = "cpu"
     lang: str = "en"
     use_structure_v3: bool = True
@@ -67,7 +68,7 @@ class OCRConfig(BaseModel):
 class ConverterConfig(BaseModel):
     backend: Literal["builtin", "markitdown"] = "builtin"
     extensions: list[str] = Field(
-        default_factory=lambda: [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".txt", ".md"]
+        default_factory=lambda: [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".ppt", ".pptx", ".txt", ".md"]
     )
     render_scanned_pdf_pages: bool = True
     extract_pdf_embedded_images: bool = False
@@ -168,6 +169,7 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_EMBEDDING_PROVIDER": ("embedding", "provider"),
         "DOC_RAG_EMBEDDING_BASE_URL": ("embedding", "base_url"),
         "DOC_RAG_EMBEDDING_MODEL": ("embedding", "model"),
+        "DOC_RAG_OCR_ENGINE": ("ocr", "engine"),
         "DOC_RAG_OCR_DEVICE": ("ocr", "device"),
         "DOC_RAG_OCR_LANG": ("ocr", "lang"),
     }

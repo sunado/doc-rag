@@ -50,22 +50,27 @@ dimension = 768
 fallback_to_hash = true
 
 [ocr]
-# PaddleOCR engine configuration
+# OCR engine configuration
 enabled = true
-# Hardware for PaddleOCR: "cpu" or "cuda"
+# Engine:
+# - "rapidocr" (default): PP-OCRv6 models via ONNX Runtime — fast setup & 5-15x faster on CPU with high accuracy
+# - "paddleocr": full PaddleOCR / PP-StructureV3 (heavier install, slower on CPU)
+# - "auto": prefer RapidOCR, fall back to PaddleOCR if installed
+engine = "rapidocr"
+# Hardware for OCR: "cpu" or "cuda"
 device = "cpu"
 lang = "en"
-# Use PP-StructureV3 for layout + Markdown table parsing (falls back to PaddleOCR 2.x/3.x)
+# Used only when engine = "paddleocr"
 use_structure_v3 = true
-# Always invoke PaddleOCR through LLM tool calls during indexing
+# Always invoke OCR through LLM tool calls during indexing
 use_llm_tool_calling = true
-# If a small 4-bit LLM misses an image tool call, run PaddleOCR on remaining images so nothing is lost
+# If a small 4-bit LLM misses an image tool call, run OCR directly on remaining images so nothing is lost
 auto_fallback_unparsed = true
 
 [converter]
 # "builtin" (PyMuPDF + python-docx + openpyxl + image extraction) or "markitdown"
 backend = "builtin"
-extensions = [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".txt", ".md"]
+extensions = [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".ppt", ".pptx", ".txt", ".md"]
 # Per-page PDF type detection: text pages extract text/tables directly; only image-only/scanned pages render to PNG for OCR
 render_scanned_pdf_pages = true
 # Set true only if you also want embedded raster images extracted & OCR'd from copyable-text PDF pages

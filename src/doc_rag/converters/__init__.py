@@ -1,4 +1,4 @@
-"""Document-to-Markdown converters for doc, docx, pdf, xlsx, xls, txt, md."""
+"""Document-to-Markdown converters for doc, docx, pdf, xlsx, xls, ppt, pptx, txt, md."""
 
 from doc_rag.converters.base import (
     ConversionOutput,

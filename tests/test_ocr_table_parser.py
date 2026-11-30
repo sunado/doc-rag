@@ -1,6 +1,12 @@
 """Tests for PaddleOCR HTML table -> GFM Markdown table and bounding-box grid conversion."""
 
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+from doc_rag.config import OCRConfig
 from doc_rag.ocr.paddle_ocr import (
+    PaddleOCRService,
     convert_html_tables_in_markdown,
     html_table_to_markdown,
     ocr_boxes_to_markdown,
@@ -59,3 +65,19 @@ def test_ocr_boxes_to_markdown_table_layout() -> None:
     assert "| Product | Units | Price |" in md
     assert "| Alpha | 25 | $10 |" in md
     assert "| Beta | 40 | $15 |" in md
+
+
+def test_rapidocr_default_engine_parses_image(tmp_path: Path) -> None:
+    cfg = OCRConfig()
+    assert cfg.engine == "rapidocr"
+
+    img_path = tmp_path / "sample_text.png"
+    img = Image.new("RGB", (480, 120), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.text((24, 42), "RapidOCR 2026 Ready", fill=(0, 0, 0))
+    img.save(img_path)
+
+    svc = PaddleOCRService(cfg)
+    result = svc.parse_image_to_markdown(img_path, prefer_markdown_table=True)
+    assert result["engine"] in ("rapidocr", "rapidocr_legacy")
+    assert "RapidOCR" in result["markdown"] or "2026" in result["markdown"]

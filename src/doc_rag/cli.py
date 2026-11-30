@@ -17,6 +17,12 @@ from rich.table import Table
 from doc_rag import __version__
 from doc_rag.config import AppConfig, load_config
 from doc_rag.converters import convert_single_document, discover_documents
+from doc_rag.estimator import (
+    IndexCheckEstimate,
+    estimate_index_time,
+    format_bytes,
+    format_duration,
+)
 from doc_rag.indexer import DocumentIndexer
 from doc_rag.kg import KnowledgeGraphStore
 from doc_rag.llm import EmbeddingClient, ImageOCRAgent, LLMClient
@@ -119,7 +125,7 @@ def _print_summary(title: str, summary: object) -> None:
 
 @app.command("index")
 def cmd_index(
-    folder: Path = typer.Argument(..., help="Folder (or file) containing doc/docx/pdf/xlsx/txt/md files."),
+    folder: Path = typer.Argument(..., help="Folder (or file) containing doc/docx/pdf/xlsx/xls/ppt/pptx/txt/md files."),
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
     data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Override sibling .data output directory."),
     db: Optional[Path] = typer.Option(None, "--db", help="Override SQLite sqlite-vec DB path."),
@@ -145,6 +151,231 @@ def cmd_index(
     _print_summary("Index Complete", summary)
     console.print(f"[dim]Temp markdown:[/dim] {cfg.paths.temp_dir}")
     console.print(f"[dim]Data output:  [/dim] {cfg.paths.data_dir}")
+
+
+def _print_check_estimate(estimate: IndexCheckEstimate, show_all_files: bool = False) -> None:
+    rt = estimate.runtime
+    if estimate.files_to_process == 0:
+        est_headline = "[bold green]0s[/bold green] (nothing new or modified to index)"
+    else:
+        est_headline = (
+            f"[bold yellow]{format_duration(estimate.estimated_seconds)}[/bold yellow] "
+            f"[dim](range: {format_duration(estimate.estimated_low_seconds)} – "
+            f"{format_duration(estimate.estimated_high_seconds)})[/dim]"
+        )
+
+    if rt.probed_llm:
+        llm_mode = (
+            f"ONLINE (probed ~{rt.gen_tokens_per_sec:.0f} gen tok/s, "
+            f"~{rt.prompt_tokens_per_sec:.0f} prompt tok/s)"
+        )
+    elif rt.llm_online:
+        llm_mode = f"ONLINE ({rt.llm_device.upper()} baseline)"
+    elif not rt.probe_attempted:
+        llm_mode = f"NOT PROBED ({rt.llm_device.upper()} baseline)"
+    else:
+        llm_mode = f"OFFLINE ({rt.llm_device.upper()} baseline)"
+
+    summary_tbl = Table(title="Index Processing Time Estimate", show_header=False)
+    summary_tbl.add_column("Metric", style="bold cyan")
+    summary_tbl.add_column("Value")
+    summary_tbl.add_row("Folder", estimate.folder)
+    summary_tbl.add_row(
+        "Files discovered",
+        f"{estimate.total_discovered} ({format_bytes(estimate.total_size_bytes)})",
+    )
+    summary_tbl.add_row(
+        "Files to process",
+        (
+            f"{estimate.files_to_process} "
+            f"[dim](new={estimate.new_files}, modified={estimate.modified_files}"
+            + (f", force={estimate.force_reindex_files}" if estimate.force_reindex_files else "")
+            + f", skipped={estimate.unchanged_files}"
+            + (f", errors={estimate.error_files}" if estimate.error_files else "")
+            + f"; {format_bytes(estimate.process_size_bytes)})[/dim]"
+        ),
+    )
+    summary_tbl.add_row(
+        "Estimated workload",
+        (
+            f"{estimate.total_pages_or_sheets} pages/sheets, "
+            f"~{estimate.total_estimated_chunks} chunks, "
+            f"{estimate.total_ocr_images} OCR image(s)"
+        ),
+    )
+    summary_tbl.add_row(
+        "Pipeline config",
+        (
+            f"device={rt.llm_device}, "
+            f"kg={'LLM' if estimate.llm_kg_enabled else 'heuristic'}, "
+            f"ocr={'on' if estimate.ocr_enabled else 'off'}"
+            + (f" ({rt.ocr_engine}" + (", LLM tool-call)" if estimate.ocr_llm_tool_calling else ")") if estimate.ocr_enabled else "")
+            + f", embeddings={rt.embedding_provider_effective}"
+        ),
+    )
+    summary_tbl.add_row("LLM backend", llm_mode)
+    summary_tbl.add_row("Estimated time", est_headline)
+    summary_tbl.add_row("Check completed in", f"{estimate.inspection_elapsed_seconds:.2f}s (read-only)")
+    console.print(summary_tbl)
+
+    if estimate.files_to_process > 0:
+        total = max(estimate.estimated_seconds, 1e-6)
+        ocr_total = estimate.ocr_init_seconds + estimate.ocr_seconds
+        emb_total = estimate.embedding_init_seconds + estimate.embedding_seconds
+
+        stage_tbl = Table(title="Estimated Time Breakdown by Stage")
+        stage_tbl.add_column("Stage", style="bold cyan")
+        stage_tbl.add_column("Workload")
+        stage_tbl.add_column("Est. Time", justify="right")
+        stage_tbl.add_column("Share", justify="right")
+
+        stages = [
+            (
+                "Document conversion",
+                f"{estimate.files_to_process} files, {estimate.total_pages_or_sheets} pages/sheets",
+                estimate.conversion_seconds,
+            ),
+            (
+                f"OCR ({rt.ocr_engine})" + (" + LLM tool calls" if estimate.ocr_llm_tool_calling else ""),
+                (
+                    f"{estimate.total_ocr_images} image(s)"
+                    + (f" (+{format_duration(estimate.ocr_init_seconds)} init)" if estimate.ocr_init_seconds else "")
+                    if estimate.ocr_enabled
+                    else "disabled (--no-ocr)"
+                ),
+                ocr_total,
+            ),
+            (
+                "KG extraction",
+                f"~{estimate.total_estimated_chunks} chunks ({'LLM' if estimate.llm_kg_enabled else 'heuristic'})",
+                estimate.kg_seconds,
+            ),
+            (
+                "Embeddings",
+                f"~{estimate.total_estimated_chunks * 3} texts ({rt.embedding_provider_effective})",
+                emb_total,
+            ),
+            (
+                "SQLite / sqlite-vec write",
+                f"~{estimate.total_estimated_chunks} chunks",
+                estimate.db_seconds,
+            ),
+        ]
+        for stage_name, workload, sec in stages:
+            pct = (sec / total) * 100.0
+            stage_tbl.add_row(stage_name, workload, format_duration(sec), f"{pct:4.1f}%")
+        stage_tbl.add_section()
+        stage_tbl.add_row(
+            "[bold]Total[/bold]",
+            "",
+            f"[bold yellow]{format_duration(estimate.estimated_seconds)}[/bold yellow]",
+            "[bold]100.0%[/bold]",
+        )
+        console.print(stage_tbl)
+
+    if estimate.files:
+        ordered = sorted(
+            estimate.files,
+            key=lambda f: (0 if f.status != "unchanged" else 1, -f.total_seconds, f.file_name.lower()),
+        )
+        limit = len(ordered) if show_all_files else 25
+        shown = ordered[:limit]
+
+        file_tbl = Table(title="Per-File Breakdown")
+        file_tbl.add_column("File", style="bold cyan", overflow="fold")
+        file_tbl.add_column("Status")
+        file_tbl.add_column("Details", overflow="fold")
+        file_tbl.add_column("Chunks", justify="right")
+        file_tbl.add_column("OCR Img", justify="right")
+        file_tbl.add_column("Est. Time", justify="right")
+
+        status_styles = {
+            "new": "[green]new[/green]",
+            "modified": "[yellow]modified[/yellow]",
+            "force_reindex": "[yellow]force[/yellow]",
+            "unchanged": "[dim]skipped[/dim]",
+            "error": "[red]error[/red]",
+        }
+        for fe in shown:
+            file_tbl.add_row(
+                fe.file_name,
+                status_styles.get(fe.status, fe.status),
+                fe.error if fe.status == "error" else fe.detail,
+                "-" if fe.status in ("unchanged", "error") else str(fe.estimated_chunks),
+                "-" if fe.status in ("unchanged", "error") else str(fe.ocr_images),
+                "0s" if fe.status in ("unchanged", "error") else format_duration(fe.total_seconds),
+            )
+        console.print(file_tbl)
+        if len(ordered) > limit:
+            console.print(
+                f"[dim]Showing top {limit} of {len(ordered)} files (pass --all to list every file).[/dim]"
+            )
+
+    for note in rt.notes:
+        console.print(f"[yellow]Note:[/yellow] {note}")
+
+    tips: list[str] = []
+    if estimate.estimated_seconds >= 60.0:
+        if estimate.llm_kg_enabled and estimate.kg_seconds >= 30.0:
+            tips.append(
+                f"Pass [bold]--no-llm-kg[/bold] to use fast local heuristic KG extraction "
+                f"(reduces estimate to ~{format_duration(estimate.estimate_without_llm_kg_seconds)})."
+            )
+        if estimate.ocr_enabled and (estimate.ocr_init_seconds + estimate.ocr_seconds) >= 30.0:
+            tips.append(
+                f"Pass [bold]--no-ocr[/bold] to skip OCR image/scanned-page parsing "
+                f"(reduces estimate to ~{format_duration(estimate.estimate_without_ocr_seconds)})."
+            )
+        if rt.llm_device == "cpu" and rt.cuda_detected:
+            tips.append("CUDA GPU detected — pass [bold]--device cuda[/bold] for much faster indexing.")
+
+    if tips:
+        console.print(Panel("\n".join(f"• {t}" for t in tips), title="Speedup Tips", border_style="blue"))
+
+
+@app.command("check")
+def cmd_check(
+    folder: Path = typer.Argument(..., help="Folder (or file) to inspect and estimate indexing time for."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Override sibling .data directory (read-only)."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Override SQLite DB path (read-only)."),
+    temp_dir: Optional[Path] = typer.Option(None, "--temp-dir", help="Override sibling .temp folder."),
+    device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
+    force: bool = typer.Option(False, "--force", "-f", help="Estimate as if re-indexing all files (--force)."),
+    no_ocr: bool = typer.Option(False, "--no-ocr", help="Estimate without PaddleOCR image parsing."),
+    no_llm_kg: bool = typer.Option(False, "--no-llm-kg", help="Estimate using fast local heuristic KG extraction."),
+    probe: bool = typer.Option(
+        True,
+        "--probe/--no-probe",
+        help="Probe running llama-server for live throughput calibration (falls back to baseline if offline).",
+    ),
+    show_all: bool = typer.Option(False, "--all", help="Show every file in the per-file breakdown table."),
+    as_json: bool = typer.Option(False, "--json", help="Emit structured JSON estimation report."),
+) -> None:
+    """Estimate `doc_rag index` processing time in read-only mode (no files or DB modified)."""
+    cfg = _load_cfg(config, target_folder=folder, data_dir=data_dir, db_path=db, temp_dir=temp_dir, device=device)
+    if no_ocr:
+        cfg.ocr.enabled = False
+    if no_llm_kg:
+        cfg.indexing.extract_kg_with_llm = False
+
+    try:
+        estimate = estimate_index_time(
+            folder=folder,
+            config=cfg,
+            force=force,
+            probe=probe,
+            on_progress=None if as_json else (lambda msg: console.print(f"[dim]>[/dim] {msg}")),
+        )
+    except FileNotFoundError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        console.print_json(json.dumps(estimate.to_dict(), ensure_ascii=False))
+        return
+
+    _print_check_estimate(estimate, show_all_files=show_all)
 
 
 @app.command("update")
@@ -324,7 +555,7 @@ def cmd_convert(
     device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
     with_ocr: bool = typer.Option(True, "--ocr/--no-ocr", help="Run LLM tool-call PaddleOCR on extracted images."),
 ) -> None:
-    """Support tool: convert doc/docx/pdf/xlsx/txt/md files into sibling `.temp/` Markdown before indexing."""
+    """Support tool: convert doc/docx/pdf/xlsx/xls/ppt/pptx/txt/md files into sibling `.temp/` Markdown before indexing."""
     cfg = _load_cfg(config, target_folder=folder, temp_dir=temp_dir, device=device)
     cfg.ocr.enabled = with_ocr
     root = folder.expanduser().resolve()
@@ -352,13 +583,20 @@ def cmd_convert(
 
 @app.command("ocr")
 def cmd_ocr(
-    image: Path = typer.Argument(..., help="Image file to parse with PaddleOCR into Markdown / Markdown table."),
+    image: Path = typer.Argument(..., help="Image file to parse with OCR into Markdown / Markdown table."),
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
     device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
+    engine: Optional[Literal["rapidocr", "paddleocr", "auto"]] = typer.Option(
+        None,
+        "--engine",
+        help="Override OCR engine: rapidocr (fast CPU ONNX, default), paddleocr, or auto.",
+    ),
     output: Optional[Path] = typer.Option(None, "--output", "-o", help="Optional path to write Markdown output."),
 ) -> None:
-    """Run PaddleOCR directly on an image and output Markdown (with Markdown tables)."""
+    """Run OCR (RapidOCR default, or PaddleOCR) directly on an image and output Markdown tables."""
     cfg = _load_cfg(config, device=device)
+    if engine is not None:
+        cfg.ocr.engine = engine
     service = PaddleOCRService(cfg.ocr)
     result = service.parse_image_to_markdown(image, prefer_markdown_table=True)
     md = result["markdown"]
@@ -449,6 +687,7 @@ fallback_to_hash = true
 
 [ocr]
 enabled = true
+engine = "rapidocr"
 device = "{device}"
 lang = "en"
 use_structure_v3 = true
@@ -457,7 +696,7 @@ auto_fallback_unparsed = true
 
 [converter]
 backend = "builtin"
-extensions = [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".txt", ".md"]
+extensions = [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".ppt", ".pptx", ".txt", ".md"]
 render_scanned_pdf_pages = true
 extract_pdf_embedded_images = false
 
@@ -524,7 +763,36 @@ def cmd_doctor(
         f"nvidia-smi: {nvsmi or 'not found'} (configured device={cfg.llm.device})",
     )
 
-    # 4. PaddleOCR
+    # 4. OCR engines (RapidOCR default + optional PaddleOCR)
+    try:
+        import importlib.metadata as importlib_metadata
+        import rapidocr  # type: ignore[import-not-found]  # noqa: F401
+
+        try:
+            ro_label = f"v{importlib_metadata.version('rapidocr')}"
+        except importlib_metadata.PackageNotFoundError:
+            ro_label = "installed"
+        tbl.add_row(
+            "RapidOCR (ONNX)",
+            "[green]OK[/green]",
+            f"{ro_label} (configured engine={cfg.ocr.engine}, device={cfg.ocr.device})",
+        )
+    except ImportError:
+        try:
+            import rapidocr_onnxruntime  # type: ignore[import-not-found]  # noqa: F401
+
+            tbl.add_row(
+                "RapidOCR (ONNX)",
+                "[green]OK[/green]",
+                f"rapidocr-onnxruntime (configured engine={cfg.ocr.engine}, device={cfg.ocr.device})",
+            )
+        except ImportError:
+            tbl.add_row(
+                "RapidOCR (ONNX)",
+                "[yellow]NOT INSTALLED[/yellow]" if cfg.ocr.engine in ("rapidocr", "auto") else "[dim]OPTIONAL[/dim]",
+                "Install fast CPU OCR: `pip install rapidocr onnxruntime`",
+            )
+
     try:
         import paddleocr  # type: ignore[import-not-found]
 
@@ -537,16 +805,16 @@ def cmd_doctor(
     except ImportError:
         tbl.add_row(
             "PaddleOCR",
-            "[yellow]NOT INSTALLED[/yellow]",
-            "Install CPU: `pip install paddlepaddle paddleocr` (or paddlepaddle-gpu for CUDA)",
+            "[yellow]NOT INSTALLED[/yellow]" if cfg.ocr.engine == "paddleocr" else "[dim]OPTIONAL[/dim]",
+            "Optional heavy engine (set ocr.engine='paddleocr'): `pip install paddlepaddle paddleocr`",
         )
 
-    # 5. Legacy .doc support
+    # 5. Legacy .doc / .ppt support
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     antiword = shutil.which("antiword")
-    doc_tools = ", ".join(x for x in (soffice, antiword) if x) or "none (optional; needed only for legacy .doc)"
+    doc_tools = ", ".join(x for x in (soffice, antiword) if x) or "none (optional; needed only for legacy .doc/.ppt)"
     tbl.add_row(
-        "Legacy .doc",
+        "Legacy .doc/.ppt",
         "[green]OK[/green]" if (soffice or antiword) else "[dim]OPTIONAL[/dim]",
         doc_tools,
     )

@@ -15,6 +15,7 @@ from doc_rag.converters.base import (
 )
 from doc_rag.converters.docx_converter import convert_doc_legacy, convert_docx
 from doc_rag.converters.pdf_converter import convert_pdf
+from doc_rag.converters.pptx_converter import convert_ppt_legacy, convert_pptx
 from doc_rag.converters.text_converter import convert_text_or_markdown
 from doc_rag.converters.xlsx_converter import convert_xls, convert_xlsx
 from doc_rag.llm.tools import ImageOCRAgent
@@ -78,6 +79,10 @@ def convert_single_document(
         conv = convert_xlsx(resolved, assets_dir=assets_dir)
     elif ext == ".xls":
         conv = convert_xls(resolved, assets_dir=assets_dir)
+    elif ext == ".pptx":
+        conv = convert_pptx(resolved, assets_dir=assets_dir)
+    elif ext == ".ppt":
+        conv = convert_ppt_legacy(resolved, assets_dir=assets_dir)
     elif ext in {".txt", ".md"}:
         conv = convert_text_or_markdown(resolved, assets_dir=assets_dir)
     else:

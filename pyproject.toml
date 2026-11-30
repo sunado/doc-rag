@@ -16,6 +16,7 @@ dependencies = [
     "sqlite-vec>=0.1.6",
     "pymupdf>=1.24.0",
     "python-docx>=1.1.2",
+    "python-pptx>=1.0.0",
     "openpyxl>=3.1.2",
     "Pillow>=10.3.0",
     "beautifulsoup4>=4.12.3",
@@ -24,8 +25,18 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# PaddleOCR (CPU) - for CUDA install paddlepaddle-gpu per PaddlePaddle docs
+# Fast CPU OCR (default): RapidOCR running PP-OCRv6 models on ONNX Runtime (lightweight & 5-15x faster on CPU)
 ocr-cpu = [
+    "rapidocr>=2.0.0",
+    "onnxruntime>=1.17.0",
+]
+# Fast CUDA OCR: RapidOCR with ONNX Runtime GPU
+ocr-cuda = [
+    "rapidocr>=2.0.0",
+    "onnxruntime-gpu>=1.17.0",
+]
+# Optional legacy PaddleOCR / PP-StructureV3 (heavier install & slower on CPU; set ocr.engine = "paddleocr")
+ocr-paddle-cpu = [
     "paddlepaddle>=3.0.0",
     "paddleocr>=3.0.0",
 ]

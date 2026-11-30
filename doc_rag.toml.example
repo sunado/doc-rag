@@ -66,8 +66,10 @@ auto_fallback_unparsed = true
 # "builtin" (PyMuPDF + python-docx + openpyxl + image extraction) or "markitdown"
 backend = "builtin"
 extensions = [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".txt", ".md"]
-# Render scanned PDF pages (pages with almost no extractable text) as PNG for OCR tool call
+# Per-page PDF type detection: text pages extract text/tables directly; only image-only/scanned pages render to PNG for OCR
 render_scanned_pdf_pages = true
+# Set true only if you also want embedded raster images extracted & OCR'd from copyable-text PDF pages
+extract_pdf_embedded_images = false
 pdf_render_dpi = 200
 scanned_page_min_chars = 40
 

@@ -459,6 +459,7 @@ auto_fallback_unparsed = true
 backend = "builtin"
 extensions = [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".txt", ".md"]
 render_scanned_pdf_pages = true
+extract_pdf_embedded_images = false
 
 [indexing]
 chunk_size = 1000

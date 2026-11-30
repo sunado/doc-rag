@@ -64,7 +64,12 @@ def convert_single_document(
     if config.converter.backend == "markitdown":
         conv = _convert_with_markitdown(resolved)
     elif ext == ".pdf":
-        conv = convert_pdf(resolved, assets_dir=assets_dir, config=config.converter)
+        conv = convert_pdf(
+            resolved,
+            assets_dir=assets_dir,
+            config=config.converter,
+            on_status=on_status,
+        )
     elif ext == ".docx":
         conv = convert_docx(resolved, assets_dir=assets_dir)
     elif ext == ".doc":

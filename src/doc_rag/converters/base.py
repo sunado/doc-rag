@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 from doc_rag.models import ExtractedImage
 
@@ -127,6 +128,12 @@ def rows_to_markdown_table(rows: list[list[str]]) -> str:
 class ConversionOutput:
     """Intermediate conversion result before LLM OCR tool resolution."""
 
-    def __init__(self, markdown: str, images: list[ExtractedImage] | None = None) -> None:
+    def __init__(
+        self,
+        markdown: str,
+        images: list[ExtractedImage] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
         self.markdown = markdown
         self.images = images or []
+        self.metadata = metadata or {}

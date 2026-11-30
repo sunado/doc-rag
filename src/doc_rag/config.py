@@ -70,6 +70,7 @@ class ConverterConfig(BaseModel):
         default_factory=lambda: [".doc", ".docx", ".pdf", ".xlsx", ".xls", ".txt", ".md"]
     )
     render_scanned_pdf_pages: bool = True
+    extract_pdf_embedded_images: bool = False
     pdf_render_dpi: int = 200
     scanned_page_min_chars: int = 40
 

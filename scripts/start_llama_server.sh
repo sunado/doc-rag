@@ -57,6 +57,17 @@ LLAMA_DIR="${LLAMA_DIR:-$PROJECT_ROOT/.tools/llama.cpp}"
 LOG_FILE="${LOG_FILE:-$PROJECT_ROOT/.tools/llama-server.log}"
 PID_FILE="${PID_FILE:-$PROJECT_ROOT/.tools/llama-server.pid}"
 
+# Ensure system Root CA bundle (e.g. Debian /usr/local/share/ca-certificates -> /etc/ssl/certs/ca-certificates.crt)
+# is honored by Python, huggingface_hub, and curl behind corporate proxies.
+for ca_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+  if [ -f "$ca_bundle" ]; then
+    export SSL_CERT_FILE="${SSL_CERT_FILE:-$ca_bundle}"
+    export REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$ca_bundle}"
+    export CURL_CA_BUNDLE="${CURL_CA_BUNDLE:-$ca_bundle}"
+    break
+  fi
+done
+
 is_server_running() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsS --max-time 2 "http://${HOST}:${PORT}/health" >/dev/null 2>&1 && return 0
@@ -103,21 +114,20 @@ download_llama_server() {
     exit 1
   fi
 
-  local asset_info
-  asset_info="$("$py_bin" - "$MODE" <<'PYEOF'
-import json, platform, re, sys, urllib.request
+  local release_json asset_info
+  release_json="$(curl -fsSL \
+    -H "User-Agent: doc-rag-installer" \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")"
+
+  asset_info="$(printf '%s' "$release_json" | "$py_bin" - "$MODE" <<'PYEOF'
+import json, platform, sys
 
 mode = sys.argv[1].lower()
 machine = platform.machine().lower()
 arch = "arm64" if machine in ("aarch64", "arm64") else "x64"
 
-req = urllib.request.Request(
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
-    headers={"User-Agent": "doc-rag-installer", "Accept": "application/vnd.github+json"},
-)
-with urllib.request.urlopen(req, timeout=30) as resp:
-    release = json.loads(resp.read().decode("utf-8"))
-
+release = json.load(sys.stdin)
 assets = release.get("assets", [])
 
 def pick_asset():

@@ -32,6 +32,17 @@ TOOLS_DIR="$PROJECT_ROOT/.tools"
 LOCAL_UV_DIR="$TOOLS_DIR/uv"
 VENV_DIR="$PROJECT_ROOT/.venv"
 
+# Honor OS custom Root CA certificates (e.g. Debian /usr/local/share/ca-certificates -> /etc/ssl/certs/ca-certificates.crt)
+export UV_NATIVE_TLS="${UV_NATIVE_TLS:-true}"
+for ca_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+  if [ -f "$ca_bundle" ]; then
+    export SSL_CERT_FILE="${SSL_CERT_FILE:-$ca_bundle}"
+    export REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$ca_bundle}"
+    export CURL_CA_BUNDLE="${CURL_CA_BUNDLE:-$ca_bundle}"
+    break
+  fi
+done
+
 mkdir -p "$TOOLS_DIR" "$PROJECT_ROOT/models"
 
 # 1. Ensure uv is installed (prefer existing uv, otherwise install locally under ./.tools/uv)

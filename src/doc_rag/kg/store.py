@@ -195,6 +195,17 @@ class KnowledgeGraphStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def set_meta(self, key: str, value: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (key, value),
+            )
+
+    def get_meta_value(self, key: str, default: str = "") -> str:
+        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else default
+
     def get_stats(self) -> dict[str, Any]:
         counts = {}
         for table in ("documents", "chunks", "entities", "relations"):
@@ -202,6 +213,8 @@ class KnowledgeGraphStore:
             counts[table] = int(row["cnt"]) if row else 0
         counts["db_path"] = str(self.db_path)
         counts["embedding_dim"] = self.embedding_dim
+        counts["embedding_provider"] = self.get_meta_value("embedding_provider", "unknown")
+        counts["embedding_model"] = self.get_meta_value("embedding_model", "unknown")
         counts["sqlite_vec_version"] = self.vec_version()
         return counts
 
@@ -415,30 +428,44 @@ class KnowledgeGraphStore:
         return [(int(r["rowid"]), float(r["distance"])) for r in rows]
 
     def search_entities_by_text(self, query_text: str, limit: int = 10) -> list[int]:
-        """Find entities whose normalized name appears in query or matches query tokens."""
+        """Find entities whose normalized name appears as whole word(s) in query or matches query tokens."""
         tokens = [t.lower() for t in _FTS_TOKEN_RE.findall(query_text) if len(t) >= 2]
         if not tokens:
             return []
+        token_set = set(tokens)
         matched: list[int] = []
         seen: set[int] = set()
 
-        # Check entities whose name is contained in the query text (e.g. "MiniCPM5")
+        # Prefer longer, more specific entity names matched on word boundaries (prevents
+        # 2-letter entities like "hr"/"la"/"in" from matching inside "threat"/"explain").
         q_low = query_text.lower()
         rows = self.conn.execute("SELECT id, normalized_name FROM entities").fetchall()
+        exact_candidates: list[tuple[int, int]] = []
         for r in rows:
             eid = int(r["id"])
             ename = str(r["normalized_name"])
-            if len(ename) >= 2 and (ename in q_low or any(tok == ename for tok in tokens)):
-                if eid not in seen:
-                    seen.add(eid)
-                    matched.append(eid)
-                    if len(matched) >= limit:
-                        return matched
-
-        # Substring fallback for remaining slots
-        for tok in tokens[:6]:
-            if len(tok) < 3:
+            if len(ename) < 2:
                 continue
+            if ename in token_set:
+                exact_candidates.append((len(ename), eid))
+            elif len(ename) >= 3 and re.search(rf"(?<![A-Za-z0-9_]){re.escape(ename)}(?![A-Za-z0-9_])", q_low):
+                exact_candidates.append((len(ename), eid))
+
+        exact_candidates.sort(key=lambda item: item[0], reverse=True)
+        for _elen, eid in exact_candidates:
+            if eid not in seen:
+                seen.add(eid)
+                matched.append(eid)
+                if len(matched) >= limit:
+                    return matched
+
+        # Substring fallback for remaining slots (longest informative tokens first)
+        informative_tokens = sorted(
+            (t for t in token_set if len(t) >= 4),
+            key=len,
+            reverse=True,
+        )
+        for tok in informative_tokens[:6]:
             sub_rows = self.conn.execute(
                 "SELECT id FROM entities WHERE normalized_name LIKE ? LIMIT ?",
                 (f"%{tok}%", limit),

@@ -7,16 +7,18 @@ Cross-platform (**Windows & Linux**, **CPU-only or CUDA**) local-first CLI toolk
 - **Local-First Setup**: Everything stays inside this folder (`.venv/`, `.tools/uv/`, `.tools/llama.cpp/`, `models/`). Run setup once, then add `doc_rag` to your `PATH` manually to call it from anywhere.
 - **Standard `llama.cpp` LLM Backend (Default Port `9992`)**: [scripts/start_llama_server.sh](scripts/start_llama_server.sh) (Linux) and [scripts/start_llama_server.ps1](scripts/start_llama_server.ps1) (Windows) automatically download `llama-server`, download **MiniCPM5 4-bit GGUF** (`openbmb/MiniCPM5-2B-GGUF` / `MiniCPM5-2B-Q4_K_M.gguf`), and start the server on port **`9992`** if it is not already running.
 - **Fast CPU-First OCR via LLM Tool Calls (RapidOCR ONNX Runtime)**: Extracts embedded images (and scanned PDF pages) to `.temp/assets/` and has the LLM invoke `ocr_parse_image` (backed by **RapidOCR** running PP-OCRv6 ONNX models — fast setup & ~5–15× faster CPU inference with strong accuracy, or optional `paddleocr`) via OpenAI tool calls to parse images and tables into clean **GitHub-Flavored Markdown tables**.
-- **Sibling `.temp` and `.data` Output Layout**: When you run `doc_rag index <target_folder>` (or `update`), `doc_rag` creates `.temp/` and `.data/` at the **same level** as `<target_folder>`:
+- **Scoped Sibling `.temp/<folder>` and `.data/<folder>` Output Layout**: When you run `doc_rag index <target_folder>` (or `update`), `doc_rag` creates `.temp/<target_folder>/` and `.data/<target_folder>/` at the **same level** as `<target_folder>`, so indexing multiple folders under the same parent never conflicts:
   ```text
   parent_dir/
-  ├── <target_folder>/         # Your doc, docx, pdf, xlsx, xls, ppt, pptx, txt, md files
-  ├── .temp/                   # Converted Markdown + extracted image assets
-  └── .data/                   # Indexed results
-      ├── knowledge_graph.db   # SQLite + sqlite-vec Knowledge Graph & FTS5 DB
-      ├── hashes.json          # SHA-256 hash manifest for incremental updates
-      ├── README.md            # Simple usage guide for this data folder
-      └── LICENSE              # MIT License
+  ├── <target_folder>/             # Your doc, docx, pdf, xlsx, xls, ppt, pptx, txt, md files
+  ├── .temp/
+  │   └── <target_folder>/         # Converted Markdown + extracted image assets
+  └── .data/
+      └── <target_folder>/         # Indexed results
+          ├── knowledge_graph.db   # SQLite + sqlite-vec Knowledge Graph & FTS5 DB
+          ├── hashes.json          # SHA-256 hash manifest for incremental updates
+          ├── README.md            # Simple usage guide for this data folder
+          └── LICENSE              # MIT License
   ```
 - **5 Core CLI Workflows**:
   1. `doc_rag index <folder>` — Discover files → convert to sibling `.temp/` Markdown → LLM calls PaddleOCR tool on images → extract KG & embed → write sibling `.data/`.

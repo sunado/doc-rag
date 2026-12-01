@@ -569,6 +569,23 @@ def cmd_serve_mcp(
     run_mcp_server(cfg)
 
 
+def _find_scoped_db_in_data_root(data_root: Path) -> Path | None:
+    """Return a `knowledge_graph.db` inside a `.data/` container (direct or scoped subfolder)."""
+    if not data_root.is_dir():
+        return None
+    direct = data_root / "knowledge_graph.db"
+    if direct.is_file():
+        return direct.resolve()
+    scoped_dbs = sorted(
+        (p.resolve() for p in data_root.glob("*/knowledge_graph.db") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if scoped_dbs:
+        return scoped_dbs[0]
+    return None
+
+
 def resolve_view_db_path(
     *,
     path: Optional[Path] = None,
@@ -591,7 +608,17 @@ def resolve_view_db_path(
         elif (candidate / ".data" / "knowledge_graph.db").is_file():
             resolved_data_dir = candidate / ".data"
         else:
-            resolved_target = candidate
+            # First check if `candidate` is an indexed target folder (sibling `.data/<target_name>/knowledge_graph.db`)
+            probe_cfg = AppConfig()
+            probe_cfg.apply_target_sibling_layout(candidate)
+            if probe_cfg.paths.db_path.is_file():
+                resolved_target = candidate
+            elif (candidate / ".data").is_dir() and (scoped_db := _find_scoped_db_in_data_root(candidate / ".data")):
+                resolved_data_dir = scoped_db.parent
+            elif candidate.name == ".data" and (scoped_db := _find_scoped_db_in_data_root(candidate)):
+                resolved_data_dir = scoped_db.parent
+            else:
+                resolved_target = candidate
 
     cfg = _load_cfg(
         config,
@@ -601,7 +628,8 @@ def resolve_view_db_path(
     )
     db_path = cfg.paths.db_path
 
-    # Convenience fallback if user runs `doc_rag view` from inside a `.data/` directory
+    # Convenience fallback if user runs `doc_rag view` from inside `.data/`, a scoped `.data/<name>/`,
+    # or a parent directory containing `.data/<name>/knowledge_graph.db`
     if (
         not db_path.is_file()
         and path is None
@@ -609,12 +637,16 @@ def resolve_view_db_path(
         and data_dir is None
         and db is None
     ):
-        cwd_db = (Path.cwd() / "knowledge_graph.db").resolve()
-        if cwd_db.is_file():
-            db_path = cwd_db
-            cfg.paths.db_path = cwd_db
-            cfg.paths.data_dir = cwd_db.parent
-            cfg.paths.hash_file = cwd_db.parent / "hashes.json"
+        cwd = Path.cwd().resolve()
+        found = (
+            _find_scoped_db_in_data_root(cwd)
+            or _find_scoped_db_in_data_root(cwd / ".data")
+        )
+        if found is not None:
+            db_path = found
+            cfg.paths.db_path = found
+            cfg.paths.data_dir = found.parent
+            cfg.paths.hash_file = found.parent / "hashes.json"
 
     return cfg, db_path
 
@@ -764,8 +796,18 @@ def cmd_status(
     st_tbl = Table(title="doc-rag Knowledge Graph Status", show_header=False)
     st_tbl.add_column("Field", style="bold cyan")
     st_tbl.add_column("Value")
-    for key in ("db_path", "sqlite_vec_version", "embedding_dim", "documents", "chunks", "entities", "relations"):
-        st_tbl.add_row(key, str(stats[key]))
+    for key in (
+        "db_path",
+        "sqlite_vec_version",
+        "embedding_provider",
+        "embedding_model",
+        "embedding_dim",
+        "documents",
+        "chunks",
+        "entities",
+        "relations",
+    ):
+        st_tbl.add_row(key, str(stats.get(key, "")))
     console.print(st_tbl)
 
     if docs:
@@ -820,10 +862,13 @@ min_p = 0.0
 max_tokens = 2048
 
 [embedding]
-provider = "llama-server"
+provider = "fastembed"
+fastembed_model = "nomic-ai/nomic-embed-text-v1.5-Q"
+cache_dir = "models/embeddings"
 base_url = "http://127.0.0.1:9992/v1"
 model = "MiniCPM5-2B-Q4_K_M"
 dimension = 768
+fallback_to_fastembed = true
 fallback_to_hash = true
 
 [ocr]
@@ -834,6 +879,11 @@ lang = "en"
 use_structure_v3 = true
 use_llm_tool_calling = true
 auto_fallback_unparsed = true
+enable_quality_retry = true
+min_confidence = 0.82
+retry_engine = "auto"
+retry_llm_model = ""
+retry_llm_base_url = ""
 
 [converter]
 backend = "builtin"
@@ -912,7 +962,28 @@ def cmd_doctor(
         f"{msg} (binary: {llama_bin or 'not on PATH'})",
     )
 
-    # 3. CUDA availability
+    # 3. Local semantic embeddings (FastEmbed ONNX / SentenceTransformers)
+    try:
+        import importlib.metadata as importlib_metadata
+        import fastembed  # type: ignore[import-not-found]  # noqa: F401
+
+        try:
+            fe_ver = f"v{importlib_metadata.version('fastembed')}"
+        except importlib_metadata.PackageNotFoundError:
+            fe_ver = "installed"
+        tbl.add_row(
+            "Local Embeddings",
+            "[green]OK[/green]",
+            f"fastembed {fe_ver} (provider={cfg.embedding.provider}, model={cfg.embedding.fastembed_model}, dim={cfg.embedding.dimension})",
+        )
+    except ImportError:
+        tbl.add_row(
+            "Local Embeddings",
+            "[yellow]NOT INSTALLED[/yellow]" if cfg.embedding.provider == "fastembed" else "[dim]OPTIONAL[/dim]",
+            f"Install local ONNX embeddings: `pip install fastembed` (configured provider={cfg.embedding.provider})",
+        )
+
+    # 4. CUDA availability
     nvsmi = shutil.which("nvidia-smi")
     tbl.add_row(
         "CUDA / GPU",

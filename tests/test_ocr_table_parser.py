@@ -7,9 +7,11 @@ from PIL import Image, ImageDraw
 from doc_rag.config import OCRConfig
 from doc_rag.ocr.paddle_ocr import (
     PaddleOCRService,
+    assess_ocr_quality,
     convert_html_tables_in_markdown,
     html_table_to_markdown,
     ocr_boxes_to_markdown,
+    postprocess_ocr_markdown,
 )
 
 
@@ -79,5 +81,43 @@ def test_rapidocr_default_engine_parses_image(tmp_path: Path) -> None:
 
     svc = PaddleOCRService(cfg)
     result = svc.parse_image_to_markdown(img_path, prefer_markdown_table=True)
-    assert result["engine"] in ("rapidocr", "rapidocr_legacy")
+    assert result["engine"] in ("rapidocr", "rapidocr_legacy", "rapidocr_server", "rapidocr_server_enhanced", "rapidocr_enhanced")
     assert "RapidOCR" in result["markdown"] or "2026" in result["markdown"]
+    assert "quality_score" in result
+    assert "mean_confidence" in result
+
+
+def test_postprocess_ocr_markdown_strips_unclosed_fences_and_deduplicates_tables() -> None:
+    corrupted = (
+        "```markdown\n"
+        "| Col A |  | Col B |\n"
+        "| --- | --- | --- |\n"
+        "| Risk Management |  | Identity & Access |\n"
+        "| Governance |  | Asset Management |\n\n"
+        "| Col A |  | Col B |\n"
+        "| --- | --- | --- |\n"
+        "| Risk Management |  | Identity & Access |\n"
+        "| Governance |  | Asset Management |\n"
+    )
+    cleaned = postprocess_ocr_markdown(corrupted)
+    assert "```" not in cleaned
+    assert cleaned.count("Risk Management") == 1
+    assert "| Col A | Col B |" in cleaned
+
+
+def test_assess_ocr_quality_flags_low_confidence_for_retry() -> None:
+    bad_dets = [
+        ([[0, 0], [50, 0], [50, 20], [0, 20]], "blurry", 0.45),
+        ([[60, 0], [110, 0], [110, 20], [60, 20]], "text", 0.55),
+    ]
+    q_bad = assess_ocr_quality(bad_dets, "blurry text", min_confidence=0.82)
+    assert q_bad["needs_retry"] is True
+    assert any("low_mean_confidence" in issue for issue in q_bad["issues"])
+
+    good_dets = [
+        ([[0, 0], [80, 0], [80, 20], [0, 20]], "Security Health Model", 0.98),
+        ([[90, 0], [180, 0], [180, 20], [90, 20]], "Risk Management", 0.96),
+    ]
+    q_good = assess_ocr_quality(good_dets, "Security Health Model | Risk Management", min_confidence=0.82)
+    assert q_good["needs_retry"] is False
+    assert q_good["score"] > q_bad["score"]

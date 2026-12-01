@@ -42,7 +42,10 @@ class HybridSearchEngine:
         pool_k = max(k * 3, 20)
         rrf_k = self.config.rrf_k
 
-        query_vec = self.embedding_client.embed_one(query)
+        if hasattr(self.embedding_client, "embed_query"):
+            query_vec = self.embedding_client.embed_query(query)
+        else:
+            query_vec = self.embedding_client.embed_one(query)
 
         # 1) Dense vector search via sqlite-vec
         vec_results = self.store.search_vector_chunks(query_vec, top_k=pool_k)

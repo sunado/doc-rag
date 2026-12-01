@@ -4,14 +4,66 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Protocol
 
 from doc_rag.config import OCRConfig
 from doc_rag.llm.client import LLMClient
 from doc_rag.models import ExtractedImage
+from doc_rag.ocr.paddle_ocr import postprocess_ocr_markdown
 
 logger = logging.getLogger(__name__)
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]{2,}|[\u4e00-\u9fff]+")
+
+
+def validate_llm_ocr_markdown(
+    llm_markdown: str,
+    raw_ocr_markdown: str,
+) -> tuple[bool, str, list[str]]:
+    """Post-process LLM OCR output and verify it did not truncate, duplicate, or corrupt raw OCR content.
+
+    Returns:
+        (is_valid, cleaned_markdown, issues)
+    """
+    issues: list[str] = []
+    raw_text = (llm_markdown or "").strip()
+    clean_raw_ocr = postprocess_ocr_markdown(raw_ocr_markdown)
+    clean_llm = postprocess_ocr_markdown(raw_text)
+
+    if not clean_llm:
+        return (False, clean_raw_ocr, ["empty_llm_output"])
+
+    if not clean_raw_ocr:
+        return (True, clean_llm, [])
+
+    # Detect unclosed markdown fences (strong indicator of max_tokens truncation)
+    if raw_text.count("```") % 2 == 1:
+        issues.append("unclosed_code_fence")
+
+    # Compare alphanumeric token recall against raw OCR text
+    raw_tokens = _TOKEN_RE.findall(clean_raw_ocr.lower())
+    llm_tokens = _TOKEN_RE.findall(clean_llm.lower())
+    if raw_tokens:
+        raw_unique = set(raw_tokens)
+        llm_unique = set(llm_tokens)
+        recall = len(raw_unique & llm_unique) / len(raw_unique)
+        if recall < 0.72:
+            issues.append(f"low_token_recall({recall:.2f})")
+
+        # Detect severe repetition / duplication loops (e.g. LLM emitting the same table twice)
+        token_ratio = len(llm_tokens) / max(1, len(raw_tokens))
+        if token_ratio > 1.65 and len(llm_tokens) - len(raw_tokens) > 25:
+            issues.append(f"excessive_duplication(ratio={token_ratio:.2f})")
+
+    # Detect severe truncation by character length
+    if len(clean_raw_ocr) >= 120 and len(clean_llm) < len(clean_raw_ocr) * 0.45:
+        issues.append(f"severe_truncation({len(clean_llm)}/{len(clean_raw_ocr)})")
+
+    if issues:
+        return (False, clean_llm, issues)
+    return (True, clean_llm, [])
 
 
 class OCRBackend(Protocol):
@@ -196,20 +248,91 @@ class ImageOCRAgent:
                         )
                     continue
 
-                # No more tool calls: return LLM's formatted Markdown if tool ran
+                # No more tool calls: post-process and validate LLM's formatted Markdown against raw OCR
                 if tool_executed:
-                    final_md = (response.content or "").strip()
-                    return (final_md or last_ocr_markdown, True, False)
+                    raw_llm_md = (response.content or "").strip()
+                    clean_raw_ocr = postprocess_ocr_markdown(last_ocr_markdown)
+                    is_valid, cleaned_md, issues = validate_llm_ocr_markdown(raw_llm_md, clean_raw_ocr)
+                    if is_valid:
+                        return (cleaned_md or clean_raw_ocr, True, False)
+
+                    logger.warning(
+                        "LLM OCR formatting degraded %s (%s); attempting stronger-model retry or clean OCR fallback.",
+                        image.image_path.name,
+                        ", ".join(issues),
+                    )
+                    retry_md = self._retry_cleanup_with_stronger_llm(
+                        image=image,
+                        raw_ocr_markdown=clean_raw_ocr,
+                        surrounding_context=surrounding_context,
+                    )
+                    if retry_md:
+                        retry_ok, retry_clean, retry_issues = validate_llm_ocr_markdown(retry_md, clean_raw_ocr)
+                        if retry_ok:
+                            return (retry_clean, True, False)
+                        logger.warning(
+                            "Stronger LLM OCR retry still failed validation for %s (%s); using post-processed raw OCR.",
+                            image.image_path.name,
+                            ", ".join(retry_issues),
+                        )
+                    return (clean_raw_ocr, True, True)
                 break
         except Exception as exc:
             logger.warning("LLM OCR tool-calling failed for %s: %s", image.image_path.name, exc)
 
         if tool_executed and last_ocr_markdown:
-            return (last_ocr_markdown, True, False)
+            return (postprocess_ocr_markdown(last_ocr_markdown), True, True)
 
         if self.ocr_config.auto_fallback_unparsed:
             logger.info("Running PaddleOCR fallback on %s", image.image_path.name)
             res = self.ocr_service.parse_image_to_markdown(allowed_path, prefer_markdown_table=True)
-            return (str(res.get("markdown", "")).strip(), False, True)
+            return (postprocess_ocr_markdown(str(res.get("markdown", ""))), False, True)
 
         return ("", False, False)
+
+    def _retry_cleanup_with_stronger_llm(
+        self,
+        *,
+        image: ExtractedImage,
+        raw_ocr_markdown: str,
+        surrounding_context: str = "",
+    ) -> str:
+        """Optionally retry OCR Markdown cleanup with a stronger configured LLM model/endpoint."""
+        retry_model = (self.ocr_config.retry_llm_model or "").strip()
+        retry_url = (self.ocr_config.retry_llm_base_url or "").strip()
+        if not retry_model and not retry_url:
+            return ""
+        base_cfg = getattr(self.llm_client, "config", None)
+        if base_cfg is None:
+            return ""
+
+        retry_cfg = base_cfg.model_copy(
+            update={
+                "model": retry_model or base_cfg.model,
+                "base_url": retry_url or base_cfg.base_url,
+                "max_tokens": max(base_cfg.max_tokens, 3072),
+            }
+        )
+        prompt = (
+            f"Clean and align the following OCR Markdown extracted from `{image.source_file.name}` "
+            f"({image.location_label}). Preserve EVERY row, cell, and word verbatim — do NOT summarize, "
+            f"truncate, duplicate, or wrap output in code fences.\n\n"
+        )
+        if surrounding_context.strip():
+            prompt += f"Context:\n{surrounding_context.strip()[:300]}\n\n"
+        prompt += f"Raw OCR Markdown:\n{raw_ocr_markdown}"
+
+        try:
+            with LLMClient(retry_cfg) as stronger_llm:
+                resp = stronger_llm.chat(
+                    messages=[
+                        {"role": "system", "content": _OCR_SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=0.0,
+                    max_tokens=retry_cfg.max_tokens,
+                )
+                return (resp.content or "").strip()
+        except Exception as exc:
+            logger.warning("Stronger LLM retry failed for %s: %s", image.image_path.name, exc)
+            return ""

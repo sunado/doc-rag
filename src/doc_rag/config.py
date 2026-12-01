@@ -67,12 +67,15 @@ class LLMConfig(BaseModel):
 
 
 class EmbeddingConfig(BaseModel):
-    provider: Literal["llama-server", "fastembed", "hash"] = "llama-server"
+    provider: Literal["fastembed", "llama-server", "sentence-transformers", "hash"] = "fastembed"
     base_url: str = "http://127.0.0.1:9992/v1"
     api_key: str = "not-needed"
     model: str = "MiniCPM5-2B-Q4_K_M"
-    fastembed_model: str = "BAAI/bge-small-en-v1.5"
+    fastembed_model: str = "nomic-ai/nomic-embed-text-v1.5-Q"
+    sentence_transformers_model: str = "BAAI/bge-base-en-v1.5"
+    cache_dir: str = "models/embeddings"
     dimension: int = 768
+    fallback_to_fastembed: bool = True
     fallback_to_hash: bool = True
 
 
@@ -84,6 +87,13 @@ class OCRConfig(BaseModel):
     use_structure_v3: bool = True
     use_llm_tool_calling: bool = True
     auto_fallback_unparsed: bool = True
+    # Quality assessment & automatic retry with stronger OCR model / preprocessing when output looks bad
+    enable_quality_retry: bool = True
+    min_confidence: float = 0.82
+    retry_engine: Literal["rapidocr_server", "paddleocr", "auto", "none"] = "auto"
+    # Optional stronger LLM model/endpoint for retrying OCR Markdown cleanup if primary LLM truncates/corrupts output
+    retry_llm_model: str = ""
+    retry_llm_base_url: str = ""
 
 
 class ConverterConfig(BaseModel):
@@ -146,6 +156,17 @@ class ViewerConfig(BaseModel):
     open_browser: bool = True
 
 
+def _resolve_target_scope(target_path: Path) -> str:
+    """Return a filesystem-safe subfolder name matching the target folder (or file stem)."""
+    if target_path.is_file() or (not target_path.exists() and target_path.suffix):
+        raw = target_path.stem or target_path.name
+    else:
+        raw = target_path.name
+    cleaned = "".join(ch if (ch.isalnum() or ch in ("-", "_", ".")) else "_" for ch in raw.strip())
+    cleaned = cleaned.strip("._")
+    return cleaned or "root"
+
+
 class AppConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
@@ -177,22 +198,27 @@ class AppConfig(BaseModel):
         data_dir_override: Path | None = None,
         db_path_override: Path | None = None,
     ) -> "AppConfig":
-        """Place `.temp` and `.data` at the same level (sibling) as `target_folder`."""
+        """Place `.temp/<target_name>` and `.data/<target_name>` at the same level as `target_folder`.
+
+        Scoping by target folder name avoids conflicts when multiple folders under the same
+        parent directory are indexed independently (e.g. `sample/data1` and `sample/data2`).
+        """
         resolved_target = target_folder.expanduser().resolve()
         sibling_root = (
             resolved_target.parent
             if resolved_target.parent != resolved_target
             else resolved_target
         )
+        scope = _resolve_target_scope(resolved_target)
         self.paths.temp_dir = (
             temp_dir_override.expanduser().resolve()
             if temp_dir_override is not None
-            else (sibling_root / ".temp").resolve()
+            else (sibling_root / ".temp" / scope).resolve()
         )
         self.paths.data_dir = (
             data_dir_override.expanduser().resolve()
             if data_dir_override is not None
-            else (sibling_root / ".data").resolve()
+            else (sibling_root / ".data" / scope).resolve()
         )
         self.paths.db_path = (
             db_path_override.expanduser().resolve()
@@ -218,9 +244,14 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_EMBEDDING_PROVIDER": ("embedding", "provider"),
         "DOC_RAG_EMBEDDING_BASE_URL": ("embedding", "base_url"),
         "DOC_RAG_EMBEDDING_MODEL": ("embedding", "model"),
+        "DOC_RAG_FASTEMBED_MODEL": ("embedding", "fastembed_model"),
+        "DOC_RAG_EMBEDDING_CACHE_DIR": ("embedding", "cache_dir"),
         "DOC_RAG_OCR_ENGINE": ("ocr", "engine"),
         "DOC_RAG_OCR_DEVICE": ("ocr", "device"),
         "DOC_RAG_OCR_LANG": ("ocr", "lang"),
+        "DOC_RAG_OCR_RETRY_ENGINE": ("ocr", "retry_engine"),
+        "DOC_RAG_OCR_RETRY_LLM_MODEL": ("ocr", "retry_llm_model"),
+        "DOC_RAG_OCR_RETRY_LLM_BASE_URL": ("ocr", "retry_llm_base_url"),
         "DOC_RAG_KG_CONCURRENCY": ("indexing", "kg_concurrency"),
         "DOC_RAG_KG_BATCH_CHARS": ("indexing", "kg_batch_chars"),
     }

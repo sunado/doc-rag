@@ -7,7 +7,7 @@ from typing import Any
 
 from doc_rag.config import OCRConfig
 from doc_rag.llm.client import ChatResponse, ToolCall
-from doc_rag.llm.tools import ImageOCRAgent, OCR_TOOL_SCHEMA
+from doc_rag.llm.tools import ImageOCRAgent, OCR_TOOL_SCHEMA, validate_llm_ocr_markdown
 from doc_rag.models import ExtractedImage
 
 
@@ -94,3 +94,68 @@ def test_llm_invokes_paddleocr_via_tool_call(tmp_path: Path) -> None:
     assert len(fake_ocr.called_paths) == 1
     assert fake_ocr.called_paths[0] == img_file.resolve()
     assert "| Latency | 12ms |" in md
+
+
+def test_llm_ocr_truncation_falls_back_to_clean_raw_ocr(tmp_path: Path) -> None:
+    raw_table = (
+        "| Domain | Grassroots | Coordinated | Embedded |\n"
+        "| --- | --- | --- | --- |\n"
+        "| Culture | Technical problem | Compliance problem | Core to enabling business |\n"
+        "| Leadership | No central owner | Silo focused on compliance | Direct access to C-Suite, Board |\n"
+        "| Technology | Basic config | Outside pressures | Business alignment and risk management |"
+    )
+
+    class RichOCRService:
+        def parse_image_to_markdown(self, image_path: str | Path, prefer_markdown_table: bool = True) -> dict[str, Any]:
+            return {"image_path": str(image_path), "engine": "rapidocr", "has_table": True, "markdown": raw_table}
+
+    class TruncatingLLM:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> ChatResponse:
+            self.step += 1
+            if self.step == 1:
+                return ChatResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="call_1",
+                            name="ocr_parse_image",
+                            arguments={"image_path": str(tmp_path / "shm.png"), "prefer_markdown_table": True},
+                        )
+                    ],
+                )
+            # Simulate small LLM truncating mid-table with unclosed ```markdown fence
+            return ChatResponse(
+                content="```markdown\n| Domain | Grassroots | Coordinated | Embedded |\n| --- | --- | --- | --- |",
+                tool_calls=[],
+            )
+
+    img_file = tmp_path / "shm.png"
+    img_file.write_bytes(b"fake-png")
+    extracted = ExtractedImage(
+        image_id="img_shm",
+        image_path=img_file,
+        source_file=tmp_path / "shm.xlsx",
+        location_label="Sheet 'Security Health Model'",
+    )
+    agent = ImageOCRAgent(
+        llm_client=TruncatingLLM(),  # type: ignore[arg-type]
+        ocr_service=RichOCRService(),
+        ocr_config=OCRConfig(enabled=True, use_llm_tool_calling=True),
+    )
+
+    md, used_tool, used_fb = agent.parse_image_via_llm_tool(extracted)
+    assert used_tool is True
+    assert used_fb is True
+    assert "```" not in md
+    assert "Direct access to C-Suite, Board" in md
+    assert "Business alignment and risk management" in md
+
+    ok, _clean, issues = validate_llm_ocr_markdown(
+        "```markdown\n| Domain | Grassroots |",
+        raw_table,
+    )
+    assert ok is False
+    assert "unclosed_code_fence" in issues

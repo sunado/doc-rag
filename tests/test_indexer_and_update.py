@@ -230,8 +230,8 @@ def test_default_port_9992_and_sibling_temp_and_data_layout(tmp_path: Path, monk
     res_idx = runner.invoke(app, ["index", str(target_dir), "--no-ocr", "--no-llm-kg"])
     assert res_idx.exit_code == 0, res_idx.stdout
 
-    sibling_temp = parent_dir / ".temp"
-    sibling_data = parent_dir / ".data"
+    sibling_temp = parent_dir / ".temp" / "my_docs"
+    sibling_data = parent_dir / ".data" / "my_docs"
     assert sibling_temp.is_dir()
     assert (sibling_temp / "markdown").is_dir()
     assert sibling_data.is_dir()
@@ -245,7 +245,18 @@ def test_default_port_9992_and_sibling_temp_and_data_layout(tmp_path: Path, monk
     assert str(doc_file.resolve()) in hashes["files"]
     assert len(hashes["files"][str(doc_file.resolve())]["sha256"]) == 64
 
-    # Search using --target resolves sibling .data/knowledge_graph.db automatically
+    # Indexing a second sibling folder under the same parent must not conflict
+    second_dir = parent_dir / "other_docs"
+    second_dir.mkdir(parents=True)
+    (second_dir / "notes.md").write_text("# Notes\n\nSecond folder isolated index.\n", encoding="utf-8")
+    res_idx2 = runner.invoke(app, ["index", str(second_dir), "--no-ocr", "--no-llm-kg"])
+    assert res_idx2.exit_code == 0, res_idx2.stdout
+    assert (parent_dir / ".temp" / "other_docs" / "markdown").is_dir()
+    assert (parent_dir / ".data" / "other_docs" / "knowledge_graph.db").is_file()
+    # Original index remains intact
+    assert (sibling_data / "knowledge_graph.db").is_file()
+
+    # Search using --target resolves sibling .data/<target_name>/knowledge_graph.db automatically
     res_search = runner.invoke(
         app,
         ["search", "port 9992", "--target", str(target_dir), "--no-llm", "--json"],
@@ -254,4 +265,13 @@ def test_default_port_9992_and_sibling_temp_and_data_layout(tmp_path: Path, monk
     payload = json.loads(res_search.stdout)
     assert payload["sources"]
     assert payload["sources"][0]["file_name"] == "handbook.md"
+
+    res_search2 = runner.invoke(
+        app,
+        ["search", "isolated index", "--target", str(second_dir), "--no-llm", "--json"],
+    )
+    assert res_search2.exit_code == 0, res_search2.stdout
+    payload2 = json.loads(res_search2.stdout)
+    assert payload2["sources"]
+    assert payload2["sources"][0]["file_name"] == "notes.md"
 

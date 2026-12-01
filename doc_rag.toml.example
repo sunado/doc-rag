@@ -1,13 +1,13 @@
 # doc-rag configuration example (works on both Windows and Linux)
 
 [paths]
-# By default, `doc_rag index/update <target_folder>` places `.temp` and `.data`
-# at the SAME LEVEL (sibling) as `<target_folder>`:
-#   <parent>/.temp/                     (converted Markdown + extracted images)
-#   <parent>/.data/knowledge_graph.db   (SQLite + sqlite-vec Knowledge Graph)
-#   <parent>/.data/hashes.json          (SHA-256 hash manifest)
-#   <parent>/.data/README.md            (simple usage guide)
-#   <parent>/.data/LICENSE              (MIT license)
+# By default, `doc_rag index/update <target_folder>` places `.temp/<target_name>` and `.data/<target_name>`
+# at the SAME LEVEL (sibling) as `<target_folder>` so multiple folders under the same parent never conflict:
+#   <parent>/.temp/<target_name>/                     (converted Markdown + extracted images)
+#   <parent>/.data/<target_name>/knowledge_graph.db   (SQLite + sqlite-vec Knowledge Graph)
+#   <parent>/.data/<target_name>/hashes.json          (SHA-256 hash manifest)
+#   <parent>/.data/<target_name>/README.md            (simple usage guide)
+#   <parent>/.data/<target_name>/LICENSE              (MIT license)
 temp_dir = ".temp"
 data_dir = ".data"
 db_path = ".data/knowledge_graph.db"
@@ -40,16 +40,21 @@ llama_server_bin = "llama-server"
 
 [embedding]
 # Provider:
-# - "llama-server": calls /v1/embeddings on embedding_base_url (e.g. llama-server --embedding)
-# - "fastembed": lightweight local ONNX embeddings (requires optional extra `embeddings-local`)
+# - "fastembed" (default): local ONNX semantic embeddings (nomic-embed-text-v1.5-Q, 768d, 8192-token context)
+# - "sentence-transformers": optional PyTorch/HuggingFace local embeddings
+# - "llama-server": calls /v1/embeddings on base_url (e.g. llama-server --embedding)
 # - "hash": zero-dependency local feature-hashing fallback (useful for offline smoke tests)
-provider = "llama-server"
+provider = "fastembed"
+fastembed_model = "nomic-ai/nomic-embed-text-v1.5-Q"
+sentence_transformers_model = "BAAI/bge-base-en-v1.5"
+cache_dir = "models/embeddings"
 base_url = "http://127.0.0.1:9992/v1"
 api_key = "not-needed"
 model = "MiniCPM5-2B-Q4_K_M"
-# Vector dimension (must match the embedding model; changing requires re-indexing)
+# Vector dimension (auto-adopted for known fastembed models on new DBs; changing requires re-indexing)
 dimension = 768
-# Fallback to local hashing vector if embedding server is unreachable (never blocks indexing)
+# If llama-server/sentence-transformers fails, try local fastembed before falling back to hash
+fallback_to_fastembed = true
 fallback_to_hash = true
 
 [ocr]
@@ -69,6 +74,13 @@ use_structure_v3 = true
 use_llm_tool_calling = true
 # If a small 4-bit LLM misses an image tool call, run OCR directly on remaining images so nothing is lost
 auto_fallback_unparsed = true
+# Quality check & automatic retry with stronger OCR model (RapidOCR SERVER / enhanced image / PaddleOCR)
+enable_quality_retry = true
+min_confidence = 0.82
+retry_engine = "auto"
+# Optional stronger LLM model/endpoint to retry OCR Markdown cleanup if primary LLM truncates/corrupts output
+retry_llm_model = ""
+retry_llm_base_url = ""
 
 [converter]
 # "builtin" (PyMuPDF + python-docx + openpyxl + image extraction) or "markitdown"

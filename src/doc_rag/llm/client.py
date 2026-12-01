@@ -355,42 +355,158 @@ def hash_embed(text: str, dimension: int) -> list[float]:
     return _normalize_vector(vec, dimension)
 
 
+def _resolve_fastembed_dimension(model_name: str) -> int | None:
+    """Look up the native vector dimension of a supported FastEmbed model, if available."""
+    try:
+        from fastembed import TextEmbedding  # type: ignore[import-not-found]
+
+        for info in TextEmbedding.list_supported_models():
+            if str(info.get("model", "")).lower() == model_name.strip().lower():
+                dim = info.get("dim")
+                if isinstance(dim, int) and dim > 0:
+                    return dim
+    except Exception:
+        pass
+    return None
+
+
 class EmbeddingClient:
-    """Embedding provider supporting llama.cpp `/v1/embeddings`, `fastembed`, or local hash fallback."""
+    """Embedding provider supporting local FastEmbed ONNX (default), SentenceTransformers, llama-server, or hash fallback."""
 
     def __init__(self, config: EmbeddingConfig) -> None:
         self.config = config
         self._http = httpx.Client(timeout=60.0)
         self._fastembed_model: Any = None
+        self._st_model: Any = None
         self._warned_fallback = False
+        self.active_provider: str = config.provider
+        self.active_model: str = self._configured_model_name()
+        self.used_fallback: bool = False
+
+    def _configured_model_name(self) -> str:
+        if self.config.provider == "fastembed":
+            return self.config.fastembed_model
+        if self.config.provider == "sentence-transformers":
+            return self.config.sentence_transformers_model
+        if self.config.provider == "hash":
+            return f"hash-{self.config.dimension}d"
+        return self.config.model
+
+    def resolve_dimension(self) -> int:
+        """Return the native dimension for the configured embedding model when known."""
+        if self.config.provider == "fastembed":
+            native = _resolve_fastembed_dimension(self.config.fastembed_model)
+            if native is not None:
+                return native
+        return self.config.dimension
 
     def close(self) -> None:
         self._http.close()
 
-    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+    def _embed_with_fastembed(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+        if self._fastembed_model is None:
+            from fastembed import TextEmbedding  # type: ignore[import-not-found]
+
+            kwargs: dict[str, Any] = {"model_name": self.config.fastembed_model}
+            if self.config.cache_dir:
+                cache_path = Path(self.config.cache_dir).expanduser()
+                cache_path.mkdir(parents=True, exist_ok=True)
+                kwargs["cache_dir"] = str(cache_path)
+            self._fastembed_model = TextEmbedding(**kwargs)
+
+        if is_query and hasattr(self._fastembed_model, "query_embed"):
+            raw_vecs = self._fastembed_model.query_embed(texts)
+        elif not is_query and hasattr(self._fastembed_model, "passage_embed"):
+            raw_vecs = self._fastembed_model.passage_embed(texts)
+        else:
+            raw_vecs = self._fastembed_model.embed(texts)
+
+        vectors = [list(map(float, v)) for v in raw_vecs]
+        self.active_provider = "fastembed"
+        self.active_model = self.config.fastembed_model
+        return [_normalize_vector(v, self.config.dimension) for v in vectors]
+
+    def _embed_with_sentence_transformers(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+        if self._st_model is None:
+            from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
+
+            kwargs: dict[str, Any] = {}
+            if self.config.cache_dir:
+                cache_path = Path(self.config.cache_dir).expanduser()
+                cache_path.mkdir(parents=True, exist_ok=True)
+                kwargs["cache_folder"] = str(cache_path)
+            self._st_model = SentenceTransformer(self.config.sentence_transformers_model, **kwargs)
+
+        model_low = self.config.sentence_transformers_model.lower()
+        prepared = texts
+        if is_query and "bge" in model_low:
+            prepared = [f"Represent this sentence for searching relevant passages: {t}" for t in texts]
+        elif "e5" in model_low:
+            prefix = "query: " if is_query else "passage: "
+            prepared = [f"{prefix}{t}" for t in texts]
+        elif "nomic" in model_low:
+            prefix = "search_query: " if is_query else "search_document: "
+            prepared = [f"{prefix}{t}" for t in texts]
+
+        arr = self._st_model.encode(prepared, normalize_embeddings=True, show_progress_bar=False)
+        vectors = [list(map(float, row)) for row in arr]
+        self.active_provider = "sentence-transformers"
+        self.active_model = self.config.sentence_transformers_model
+        return [_normalize_vector(v, self.config.dimension) for v in vectors]
+
+    def _fallback_embed(self, texts: list[str], reason: Exception, *, is_query: bool = False) -> list[list[float]]:
+        if self.config.provider != "fastembed" and self.config.fallback_to_fastembed:
+            try:
+                vecs = self._embed_with_fastembed(texts, is_query=is_query)
+                self.used_fallback = True
+                if not self._warned_fallback:
+                    logger.warning(
+                        "%s embeddings unavailable (%s); falling back to local FastEmbed (%s).",
+                        self.config.provider,
+                        reason,
+                        self.config.fastembed_model,
+                    )
+                    self._warned_fallback = True
+                return vecs
+            except Exception as fe_exc:
+                logger.debug("FastEmbed fallback also unavailable: %s", fe_exc)
+
+        if not self.config.fallback_to_hash:
+            raise reason
+        if not self._warned_fallback:
+            logger.warning(
+                "%s embeddings unavailable (%s); falling back to deterministic hash embeddings.",
+                self.config.provider,
+                reason,
+            )
+            self._warned_fallback = True
+        self.active_provider = "hash"
+        self.active_model = f"hash-{self.config.dimension}d"
+        self.used_fallback = True
+        return [hash_embed(t, self.config.dimension) for t in texts]
+
+    def embed_texts(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
         if not texts:
             return []
 
         if self.config.provider == "hash":
+            self.active_provider = "hash"
+            self.active_model = f"hash-{self.config.dimension}d"
             return [hash_embed(t, self.config.dimension) for t in texts]
 
         if self.config.provider == "fastembed":
             try:
-                if self._fastembed_model is None:
-                    from fastembed import TextEmbedding  # type: ignore[import-not-found]
-
-                    self._fastembed_model = TextEmbedding(model_name=self.config.fastembed_model)
-                vectors = [list(map(float, v)) for v in self._fastembed_model.embed(texts)]
-                return [_normalize_vector(v, self.config.dimension) for v in vectors]
+                return self._embed_with_fastembed(texts, is_query=is_query)
             except Exception as exc:
-                if not self.config.fallback_to_hash:
-                    raise
-                if not self._warned_fallback:
-                    logger.warning("fastembed failed (%s); falling back to local hash embeddings.", exc)
-                    self._warned_fallback = True
-                return [hash_embed(t, self.config.dimension) for t in texts]
+                return self._fallback_embed(texts, exc, is_query=is_query)
 
-        # Default: llama-server `/v1/embeddings`
+        if self.config.provider == "sentence-transformers":
+            try:
+                return self._embed_with_sentence_transformers(texts, is_query=is_query)
+            except Exception as exc:
+                return self._fallback_embed(texts, exc, is_query=is_query)
+
+        # llama-server `/v1/embeddings`
         try:
             url = f"{self.config.base_url.rstrip('/')}/embeddings"
             headers = {"Content-Type": "application/json"}
@@ -407,17 +523,19 @@ class EmbeddingClient:
             vectors = [list(map(float, item["embedding"])) for item in data]
             if len(vectors) != len(texts):
                 raise RuntimeError("Embedding count mismatch from llama-server")
+            self.active_provider = "llama-server"
+            self.active_model = self.config.model
             return [_normalize_vector(v, self.config.dimension) for v in vectors]
         except Exception as exc:
-            if not self.config.fallback_to_hash:
-                raise
-            if not self._warned_fallback:
-                logger.warning(
-                    "llama-server embeddings unavailable (%s); falling back to deterministic hash embeddings.",
-                    exc,
-                )
-                self._warned_fallback = True
-            return [hash_embed(t, self.config.dimension) for t in texts]
+            return self._fallback_embed(texts, exc, is_query=is_query)
 
-    def embed_one(self, text: str) -> list[float]:
-        return self.embed_texts([text])[0]
+    def embed_one(self, text: str, *, is_query: bool = False) -> list[float]:
+        return self.embed_texts([text], is_query=is_query)[0]
+
+    def embed_query(self, query: str) -> list[float]:
+        """Embed a search query (applying asymmetric query prefixes for retrieval models)."""
+        return self.embed_one(query, is_query=True)
+
+    def embed_passages(self, texts: list[str]) -> list[list[float]]:
+        """Embed document chunks/passages (applying asymmetric passage prefixes when supported)."""
+        return self.embed_texts(texts, is_query=False)

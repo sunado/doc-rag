@@ -13,7 +13,7 @@ build/
 .data/
 .doc_rag/
 .tools/
-models/*.gguf
+models/
 *.log
 sample/
 # OS

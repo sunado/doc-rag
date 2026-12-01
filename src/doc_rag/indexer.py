@@ -46,6 +46,13 @@ class DocumentIndexer:
         self._owns_llm = llm_client is None
         self._owns_emb = embedding_client is None
 
+        self.llm_client = llm_client or LLMClient(config.llm)
+        self.embedding_client = embedding_client or EmbeddingClient(config.embedding)
+
+        # If creating a brand-new DB, adopt the configured embedding model's native dimension
+        if store is None and not config.paths.db_path.exists() and hasattr(self.embedding_client, "resolve_dimension"):
+            config.embedding.dimension = self.embedding_client.resolve_dimension()
+
         self.store = store or KnowledgeGraphStore(
             db_path=config.paths.db_path,
             embedding_dim=config.embedding.dimension,
@@ -53,8 +60,6 @@ class DocumentIndexer:
         # Keep embedding dimension synced with existing DB if DB already existed
         self.config.embedding.dimension = self.store.embedding_dim
 
-        self.llm_client = llm_client or LLMClient(config.llm)
-        self.embedding_client = embedding_client or EmbeddingClient(config.embedding)
         self.ocr_service = ocr_service or PaddleOCRService(config.ocr)
         self.ocr_agent = ImageOCRAgent(
             llm_client=self.llm_client,
@@ -164,6 +169,11 @@ class DocumentIndexer:
             chunk_relations=chunk_relations,
             entity_embeddings=entity_embeddings,
         )
+        if hasattr(self.store, "set_meta"):
+            provider_used = getattr(self.embedding_client, "active_provider", self.config.embedding.provider)
+            model_used = getattr(self.embedding_client, "active_model", self.config.embedding.model)
+            self.store.set_meta("embedding_provider", str(provider_used))
+            self.store.set_meta("embedding_model", str(model_used))
 
         return (
             len(chunks),

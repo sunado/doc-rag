@@ -37,46 +37,61 @@ class HybridSearchEngine:
         self.config = config or SearchConfig()
 
     def retrieve(self, query: str, top_k: int | None = None) -> tuple[list[SearchHit], list[dict[str, Any]]]:
-        """Run hybrid retrieval (Vector + FTS5 + KG) without LLM answer synthesis."""
+        """Run hybrid retrieval (Vector + FTS5 by default, plus optional KG traversal when graph_weight > 0)."""
         k = top_k or self.config.top_k
         pool_k = max(k * 3, 20)
         rrf_k = self.config.rrf_k
 
-        if hasattr(self.embedding_client, "embed_query"):
-            query_vec = self.embedding_client.embed_query(query)
-        else:
-            query_vec = self.embedding_client.embed_one(query)
+        use_vec = self.config.vector_weight > 0
+        use_fts = self.config.fts_weight > 0
+        use_graph = self.config.graph_weight > 0
+
+        query_vec: list[float] | None = None
+        if use_vec or use_graph:
+            if hasattr(self.embedding_client, "embed_query"):
+                query_vec = self.embedding_client.embed_query(query)
+            else:
+                query_vec = self.embedding_client.embed_one(query)
 
         # 1) Dense vector search via sqlite-vec
-        vec_results = self.store.search_vector_chunks(query_vec, top_k=pool_k)
-        vec_ranks = {cid: rank for rank, (cid, _dist) in enumerate(vec_results, start=1)}
+        vec_ranks: dict[int, int] = {}
+        if use_vec and query_vec is not None:
+            vec_results = self.store.search_vector_chunks(query_vec, top_k=pool_k)
+            vec_ranks = {cid: rank for rank, (cid, _dist) in enumerate(vec_results, start=1)}
 
         # 2) Sparse lexical search via FTS5 BM25
-        fts_results = self.store.search_fts_chunks(query, top_k=pool_k)
-        fts_ranks = {cid: rank for rank, (cid, _score) in enumerate(fts_results, start=1)}
+        fts_ranks: dict[int, int] = {}
+        if use_fts:
+            fts_results = self.store.search_fts_chunks(query, top_k=pool_k)
+            fts_ranks = {cid: rank for rank, (cid, _score) in enumerate(fts_results, start=1)}
 
-        # 3) Knowledge Graph search: vector-similar entities + text-matched entities -> N-hop traversal
-        seed_entities: list[int] = []
-        seen_eids: set[int] = set()
-        for eid in self.store.search_entities_by_text(query, limit=8):
-            if eid not in seen_eids:
-                seen_eids.add(eid)
-                seed_entities.append(eid)
-        for eid, _dist in self.store.search_vector_entities(query_vec, top_k=8):
-            if eid not in seen_eids:
-                seen_eids.add(eid)
-                seed_entities.append(eid)
+        # 3) Optional Knowledge Graph search (skipped when graph_weight == 0 for low-latency Vector+FTS5)
+        graph_ranks: dict[int, int] = {}
+        chunk_entity_names: dict[int, list[str]] = {}
+        triples: list[dict[str, Any]] = []
+        if use_graph and query_vec is not None:
+            seed_entities: list[int] = []
+            seen_eids: set[int] = set()
+            for eid in self.store.search_entities_by_text(query, limit=8):
+                if eid not in seen_eids:
+                    seen_eids.add(eid)
+                    seed_entities.append(eid)
+            for eid, _dist in self.store.search_vector_entities(query_vec, top_k=8):
+                if eid not in seen_eids:
+                    seen_eids.add(eid)
+                    seed_entities.append(eid)
 
-        graph_data = self.store.expand_graph(seed_entities, hops=self.config.graph_hops)
-        graph_chunk_scores: dict[int, float] = graph_data["chunk_scores"]
-        graph_sorted = sorted(graph_chunk_scores.items(), key=lambda kv: kv[1], reverse=True)[:pool_k]
-        graph_ranks = {cid: rank for rank, (cid, _sc) in enumerate(graph_sorted, start=1)}
-        chunk_entity_names: dict[int, list[str]] = graph_data["chunk_entity_names"]
+            graph_data = self.store.expand_graph(seed_entities, hops=self.config.graph_hops)
+            graph_chunk_scores: dict[int, float] = graph_data["chunk_scores"]
+            graph_sorted = sorted(graph_chunk_scores.items(), key=lambda kv: kv[1], reverse=True)[:pool_k]
+            graph_ranks = {cid: rank for rank, (cid, _sc) in enumerate(graph_sorted, start=1)}
+            chunk_entity_names = graph_data["chunk_entity_names"]
+            triples = graph_data["triples"]
 
         # 4) Weighted Reciprocal Rank Fusion (RRF)
         candidate_ids = set(vec_ranks) | set(fts_ranks) | set(graph_ranks)
         if not candidate_ids:
-            return [], graph_data["triples"]
+            return [], triples
 
         fused_scores: dict[int, float] = {}
         for cid in candidate_ids:
@@ -119,7 +134,7 @@ class HybridSearchEngine:
                 )
             )
 
-        return hits, graph_data["triples"]
+        return hits, triples
 
     def search(
         self,

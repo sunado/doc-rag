@@ -93,6 +93,7 @@ class LLMClient:
         self._server_proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
         self._response_format_supported = True
+        self._chat_template_kwargs_supported = True
 
     def close(self) -> None:
         self._http.close()
@@ -183,6 +184,8 @@ class LLMClient:
                 "--cache-prompt",
                 "--min-p",
                 str(self.config.min_p),
+                "--reasoning",
+                "on" if self.config.enable_thinking else "off",
                 "--jinja",
             ]
             logger.info("Starting llama-server: %s", " ".join(cmd))
@@ -273,6 +276,9 @@ class LLMClient:
         use_rf = bool(response_format and self._response_format_supported)
         if use_rf:
             payload["response_format"] = response_format
+        use_ctk = bool(not self.config.enable_thinking and self._chat_template_kwargs_supported)
+        if use_ctk:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
@@ -287,6 +293,14 @@ class LLMClient:
             )
             self._response_format_supported = False
             payload.pop("response_format", None)
+            resp = self._http.post(url, json=payload, headers=headers)
+        if use_ctk and resp.status_code in (400, 422):
+            logger.debug(
+                "LLM server rejected chat_template_kwargs (HTTP %s); retrying without enable_thinking override.",
+                resp.status_code,
+            )
+            self._chat_template_kwargs_supported = False
+            payload.pop("chat_template_kwargs", None)
             resp = self._http.post(url, json=payload, headers=headers)
         resp.raise_for_status()
         return self._parse_openai_response(resp.json())

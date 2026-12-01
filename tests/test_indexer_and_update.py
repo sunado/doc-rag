@@ -214,7 +214,14 @@ enabled = false
 def test_default_port_9992_and_sibling_temp_and_data_layout(tmp_path: Path, monkeypatch) -> None:
     cfg = AppConfig()
     assert cfg.llm.base_url == "http://127.0.0.1:9992/v1"
-    assert cfg.embedding.base_url == "http://127.0.0.1:9992/v1"
+    assert cfg.llm.enable_thinking is False
+    assert cfg.embedding.provider == "llama-server"
+    assert cfg.embedding.base_url == "http://127.0.0.1:9993/v1"
+    assert cfg.embedding.model == "nomic-embed-text-v1.5"
+    assert cfg.indexing.extract_kg_with_llm is False
+    assert cfg.search.vector_weight == 0.67
+    assert cfg.search.fts_weight == 0.33
+    assert cfg.search.graph_weight == 0.0
 
     parent_dir = tmp_path / "workspace"
     target_dir = parent_dir / "my_docs"

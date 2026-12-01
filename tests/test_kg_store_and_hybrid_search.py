@@ -84,3 +84,111 @@ def test_sqlite_vec_kg_hybrid_search_returns_file_and_position(tmp_path: Path) -
     mcp = create_mcp_server(cfg)
     assert mcp.name == "doc-rag"
     emb.close()
+
+
+def test_default_retrieval_uses_vector_plus_fts_and_skips_kg(tmp_path: Path) -> None:
+    cfg = AppConfig()
+    assert cfg.search.vector_weight == 0.67
+    assert cfg.search.fts_weight == 0.33
+    assert cfg.search.graph_weight == 0.0
+
+    cfg.paths.db_path = tmp_path / "kg.db"
+    cfg.embedding.provider = "hash"
+    cfg.embedding.dimension = 128
+
+    src_file = tmp_path / "guide.md"
+    markdown = "# Guide\n\nVector plus FTS5 hybrid retrieval avoids unnecessary KG scans.\n"
+    src_file.write_text(markdown, encoding="utf-8")
+    chunks = chunk_markdown_document(markdown, source_path=src_file, chunk_size=300, chunk_overlap=40)
+    emb = EmbeddingClient(cfg.embedding)
+    chunk_vecs = emb.embed_texts([c.content for c in chunks])
+
+    with KnowledgeGraphStore(cfg.paths.db_path, embedding_dim=128) as store:
+        store.upsert_document(
+            file_path=str(src_file.resolve()),
+            file_name=src_file.name,
+            file_ext=".md",
+            file_hash="def456",
+            file_size=len(markdown),
+            mtime=1.0,
+            temp_md_path=str(tmp_path / "guide.md"),
+            chunks=chunks,
+            chunk_embeddings=chunk_vecs,
+            chunk_entities=[[] for _ in chunks],
+            chunk_relations=[[] for _ in chunks],
+            entity_embeddings={},
+        )
+
+        # Fail immediately if KG lookup methods are invoked under default graph_weight=0.0
+        def _boom(*args, **kwargs):
+            raise AssertionError("KG retrieval should be skipped when graph_weight == 0.0")
+
+        store.search_entities_by_text = _boom  # type: ignore[method-assign]
+        store.search_vector_entities = _boom  # type: ignore[method-assign]
+        store.expand_graph = _boom  # type: ignore[method-assign]
+
+        engine = HybridSearchEngine(store=store, embedding_client=emb, llm_client=None, config=cfg.search)
+        hits, triples = engine.retrieve("Vector plus FTS5 hybrid retrieval", top_k=3)
+        assert len(hits) == 1
+        assert hits[0].vector_rank == 1
+        assert hits[0].fts_rank == 1
+        assert hits[0].graph_rank is None
+        assert triples == []
+    emb.close()
+
+
+def test_fts_stopwords_and_fts_entities_backfill_and_cleanup(tmp_path: Path) -> None:
+    from doc_rag.kg.store import _safe_fts_query
+    from doc_rag.models import EntityItem
+
+    # Stopwords stripped, informative tokens kept, CJK preserved, stopword-only fallback safe
+    assert _safe_fts_query("What are the challenges in estimating output impedance?") == (
+        '"challenges" OR "estimating" OR "output" OR "impedance"'
+    )
+    assert _safe_fts_query("to be or not to be") == '"to" OR "be" OR "or" OR "not"'
+    assert '"向量"' in _safe_fts_query("the 向量 search")
+
+    db_path = tmp_path / "legacy_kg.db"
+    src_file = tmp_path / "grid.md"
+    markdown = "# Grid Impedance\n\nOutput impedance estimation in inverter grids uses Kalman Filter.\n"
+    src_file.write_text(markdown, encoding="utf-8")
+    chunks = chunk_markdown_document(markdown, source_path=src_file, chunk_size=300, chunk_overlap=40)
+    cfg = AppConfig()
+    cfg.embedding.provider = "hash"
+    cfg.embedding.dimension = 64
+    emb = EmbeddingClient(cfg.embedding)
+    vecs = emb.embed_texts([c.content for c in chunks])
+    ents = [EntityItem(name="Kalman Filter", entity_type="METHOD", description="Recursive state estimator")]
+
+    with KnowledgeGraphStore(db_path, embedding_dim=64) as store:
+        store.upsert_document(
+            file_path=str(src_file.resolve()),
+            file_name=src_file.name,
+            file_ext=".md",
+            file_hash="hash1",
+            file_size=len(markdown),
+            mtime=1.0,
+            temp_md_path=str(tmp_path / "grid.md"),
+            chunks=chunks,
+            chunk_embeddings=vecs,
+            chunk_entities=[ents for _ in chunks],
+            chunk_relations=[[] for _ in chunks],
+            entity_embeddings={ents[0].normalized_name: vecs[0]},
+        )
+        assert store.search_entities_by_text("How does Kalman Filter work?", limit=5)
+        # Simulate opening a pre-upgrade DB that had entities but an empty/missing fts_entities table
+        with store.conn:
+            store.conn.execute("DROP TABLE fts_entities")
+
+    # Re-opening automatically recreates & backfills fts_entities with zero re-indexing
+    with KnowledgeGraphStore(db_path, embedding_dim=64) as store:
+        fts_cnt = store.conn.execute("SELECT COUNT(*) FROM fts_entities").fetchone()[0]
+        assert fts_cnt == 1
+        eids = store.search_entities_by_text("Kalman Filter", limit=5)
+        assert len(eids) == 1
+
+        # Deleting the document prunes orphan entities from both entities and fts_entities
+        assert store.delete_document_by_path(str(src_file.resolve())) is True
+        assert store.conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0] == 0
+        assert store.conn.execute("SELECT COUNT(*) FROM fts_entities").fetchone()[0] == 0
+    emb.close()

@@ -2,19 +2,22 @@
 set -euo pipefail
 
 # Local-first llama.cpp server launcher for doc-rag:
-#   1. Checks if llama-server is already running on HOST:PORT (default 127.0.0.1:9992)
-#   2. Auto-downloads prebuilt llama-server into ./.tools/llama.cpp if not installed
-#   3. Auto-downloads MiniCPM5 4-bit GGUF into ./models if not present
-#   4. Starts llama-server (foreground by default, or background with --background / BACKGROUND=1)
+#   1. Auto-downloads prebuilt llama-server into ./.tools/llama.cpp if not installed
+#   2. Auto-downloads chat LLM (MiniCPM5-2B-Q4_K_M.gguf) + embedding model (nomic-embed-text-v1.5.Q8_0.gguf) into ./models
+#   3. Starts dedicated embedding llama-server on HOST:EMBED_PORT (default 127.0.0.1:9993)
+#   4. Starts chat LLM llama-server on HOST:PORT (default 127.0.0.1:9992) with reasoning disabled by default (--reasoning off)
 #
 # Usage:
 #   ./scripts/start_llama_server.sh [cpu|cuda|vulkan] [--background]
 #
 # Environment overrides:
-#   HOST=127.0.0.1  PORT=9992  CTX_SIZE=16384(gpu)/8192(cpu)  NGL=99(gpu)/0(cpu)
-#   PARALLEL=4(gpu)/1(cpu)  FLASH_ATTN=on  CACHE_TYPE_K=q8_0(gpu)/q4_0(cpu)  CACHE_TYPE_V=q8_0(gpu)/q4_0(cpu)
-#   CUDA_VERSION=13
+#   HOST=127.0.0.1  PORT=9992  EMBED_PORT=9993  START_EMBEDDING=1
+#   CTX_SIZE=16384(gpu)/8192(cpu)  NGL=99(gpu)/0(cpu)  PARALLEL=4(gpu)/1(cpu)
+#   FLASH_ATTN=on  CACHE_TYPE_K=q8_0(gpu)/q4_0(cpu)  CACHE_TYPE_V=q8_0(gpu)/q4_0(cpu)
+#   REASONING=off  CUDA_VERSION=13
 #   MODEL_REPO=openbmb/MiniCPM5-2B-GGUF  MODEL_FILE=MiniCPM5-2B-Q4_K_M.gguf
+#   EMBED_MODEL_REPO=nomic-ai/nomic-embed-text-v1.5-GGUF  EMBED_MODEL_FILE=nomic-embed-text-v1.5.Q8_0.gguf
+#   EMBED_CTX_SIZE=32768(gpu)/16384(cpu)  EMBED_PARALLEL=4(gpu)/2(cpu)
 #   LLAMA_DIR=./.tools/llama.cpp  MODEL_DIR=./models  BACKGROUND=0
 
 SCRIPT_PATH="${BASH_SOURCE[0]}"
@@ -38,7 +41,7 @@ for arg in "$@"; do
       ;;
     -h|--help)
       echo "Usage: $0 [cpu|cuda|vulkan] [--background]"
-      echo "Defaults: MODE=cpu, HOST=127.0.0.1, PORT=9992"
+      echo "Defaults: MODE=cpu, HOST=127.0.0.1, PORT=9992 (LLM, --reasoning off), EMBED_PORT=9993 (nomic-embed-text-v1.5)"
       exit 0
       ;;
     *)
@@ -51,25 +54,37 @@ done
 
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-9992}"
+EMBED_PORT="${EMBED_PORT:-9993}"
+START_EMBEDDING="${START_EMBEDDING:-1}"
+REASONING="${REASONING:-off}"
+
 if [ "$MODE" = "cuda" ] || [ "$MODE" = "vulkan" ]; then
   PARALLEL="${PARALLEL:-4}"
   CTX_SIZE="${CTX_SIZE:-16384}"
   CACHE_TYPE_K="${CACHE_TYPE_K:-q8_0}"
   CACHE_TYPE_V="${CACHE_TYPE_V:-q8_0}"
+  EMBED_PARALLEL="${EMBED_PARALLEL:-4}"
+  EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-32768}"
 else
   PARALLEL="${PARALLEL:-1}"
   CTX_SIZE="${CTX_SIZE:-8192}"
   CACHE_TYPE_K="${CACHE_TYPE_K:-q4_0}"
   CACHE_TYPE_V="${CACHE_TYPE_V:-q4_0}"
+  EMBED_PARALLEL="${EMBED_PARALLEL:-2}"
+  EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-16384}"
 fi
 FLASH_ATTN="${FLASH_ATTN:-on}"
 CUDA_VERSION="${CUDA_VERSION:-13}"
 MODEL_DIR="${MODEL_DIR:-$PROJECT_ROOT/models}"
 MODEL_REPO="${MODEL_REPO:-openbmb/MiniCPM5-2B-GGUF}"
 MODEL_FILE="${MODEL_FILE:-MiniCPM5-2B-Q4_K_M.gguf}"
+EMBED_MODEL_REPO="${EMBED_MODEL_REPO:-nomic-ai/nomic-embed-text-v1.5-GGUF}"
+EMBED_MODEL_FILE="${EMBED_MODEL_FILE:-nomic-embed-text-v1.5.Q8_0.gguf}"
 LLAMA_DIR="${LLAMA_DIR:-$PROJECT_ROOT/.tools/llama.cpp}"
 LOG_FILE="${LOG_FILE:-$PROJECT_ROOT/.tools/llama-server.log}"
 PID_FILE="${PID_FILE:-$PROJECT_ROOT/.tools/llama-server.pid}"
+EMBED_LOG_FILE="${EMBED_LOG_FILE:-$PROJECT_ROOT/.tools/llama-embed-server.log}"
+EMBED_PID_FILE="${EMBED_PID_FILE:-$PROJECT_ROOT/.tools/llama-embed-server.pid}"
 
 # Ensure system Root CA bundle (e.g. Debian /usr/local/share/ca-certificates -> /etc/ssl/certs/ca-certificates.crt)
 # is honored by Python, huggingface_hub, and curl behind corporate proxies.
@@ -82,13 +97,14 @@ for ca_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle
   fi
 done
 
-is_server_running() {
+is_port_running() {
+  local check_port="$1"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 2 "http://${HOST}:${PORT}/health" >/dev/null 2>&1 && return 0
-    curl -fsS --max-time 2 "http://${HOST}:${PORT}/v1/models" >/dev/null 2>&1 && return 0
+    curl -fsS --max-time 2 "http://${HOST}:${check_port}/health" >/dev/null 2>&1 && return 0
+    curl -fsS --max-time 2 "http://${HOST}:${check_port}/v1/models" >/dev/null 2>&1 && return 0
   fi
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c "import socket, sys; s = socket.socket(); s.settimeout(1.0); sys.exit(0 if s.connect_ex(('${HOST}', int('${PORT}'))) == 0 else 1)" >/dev/null 2>&1 && return 0
+    python3 -c "import socket, sys; s = socket.socket(); s.settimeout(1.0); sys.exit(0 if s.connect_ex(('${HOST}', int('${check_port}'))) == 0 else 1)" >/dev/null 2>&1 && return 0
   fi
   return 1
 }
@@ -230,7 +246,6 @@ def pick_from_release(assets):
         cuda_bins = [a for a in ubuntu_bins if "-cuda-" in a["name"].lower()]
         if not cuda_bins:
             return []
-        # Prefer configured CUDA major version (default CUDA 13.x), newest minor first
         preferred_tag = f"cuda-{cuda_ver}"
         cuda_bins.sort(
             key=lambda a: (
@@ -240,7 +255,6 @@ def pick_from_release(assets):
             )
         )
         chosen = cuda_bins[0]
-        # Also locate matching cudart runtime archive if available
         suffix = chosen["name"].split("bin-ubuntu-", 1)[1]
         cudart = next(
             (a for a in assets if a["name"].lower().startswith("cudart-") and a["name"].endswith(suffix)),
@@ -304,31 +318,64 @@ PYEOF
   fi
 }
 
-download_gguf_model() {
+download_gguf_file() {
+  local repo="$1"
+  local file_name="$2"
   mkdir -p "$MODEL_DIR"
-  local model_path="$MODEL_DIR/$MODEL_FILE"
+  local model_path="$MODEL_DIR/$file_name"
   if [ -f "$model_path" ]; then
     return 0
   fi
 
   echo "[start_llama_server] Model not found at $model_path"
   if command -v hf >/dev/null 2>&1; then
-    echo "[start_llama_server] Downloading $MODEL_REPO/$MODEL_FILE via hf..."
-    hf download "$MODEL_REPO" "$MODEL_FILE" --local-dir "$MODEL_DIR"
+    echo "[start_llama_server] Downloading $repo/$file_name via hf..."
+    hf download "$repo" "$file_name" --local-dir "$MODEL_DIR"
   elif command -v huggingface-cli >/dev/null 2>&1; then
-    echo "[start_llama_server] Downloading $MODEL_REPO/$MODEL_FILE via huggingface-cli..."
-    huggingface-cli download "$MODEL_REPO" "$MODEL_FILE" --local-dir "$MODEL_DIR"
+    echo "[start_llama_server] Downloading $repo/$file_name via huggingface-cli..."
+    huggingface-cli download "$repo" "$file_name" --local-dir "$MODEL_DIR"
   else
-    local hf_url="https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}"
+    local hf_url="https://huggingface.co/${repo}/resolve/main/${file_name}"
     echo "[start_llama_server] Downloading $hf_url via curl..."
     curl -fL --retry 3 -C - -o "${model_path}.part" "$hf_url"
     mv "${model_path}.part" "$model_path"
   fi
 }
 
-# 1. Check if already running on HOST:PORT
-if is_server_running; then
-  echo "[start_llama_server] llama-server is already running on http://${HOST}:${PORT}"
+wait_for_port() {
+  local target_port="$1"
+  local server_pid="$2"
+  local log_path="$3"
+  local label="$4"
+  for _ in $(seq 1 60); do
+    if is_port_running "$target_port"; then
+      echo "[start_llama_server] ${label} ready (PID ${server_pid}) at http://${HOST}:${target_port} (logs: ${log_path})"
+      return 0
+    fi
+    if ! kill -0 "$server_pid" 2>/dev/null; then
+      echo "Error: ${label} exited unexpectedly. Check log: ${log_path}" >&2
+      tail -n 30 "$log_path" >&2 || true
+      return 1
+    fi
+    sleep 1
+  done
+  echo "Warning: ${label} (PID ${server_pid}) is still warming up. Check log: ${log_path}"
+  return 0
+}
+
+# 1. Check which servers are already running
+LLM_ALREADY_RUNNING=0
+EMBED_ALREADY_RUNNING=0
+if is_port_running "$PORT"; then
+  LLM_ALREADY_RUNNING=1
+  echo "[start_llama_server] Chat LLM llama-server is already running on http://${HOST}:${PORT}"
+fi
+if [ "$START_EMBEDDING" = "1" ] && is_port_running "$EMBED_PORT"; then
+  EMBED_ALREADY_RUNNING=1
+  echo "[start_llama_server] Embedding llama-server is already running on http://${HOST}:${EMBED_PORT}"
+fi
+
+if [ "$LLM_ALREADY_RUNNING" = "1" ] && { [ "$START_EMBEDDING" != "1" ] || [ "$EMBED_ALREADY_RUNNING" = "1" ]; }; then
   exit 0
 fi
 
@@ -341,11 +388,18 @@ if ! LLAMA_BIN="$(find_llama_server)"; then
   }
 fi
 
-# 3. Ensure GGUF model exists (auto-download if missing)
-download_gguf_model
-MODEL_PATH="$MODEL_DIR/$MODEL_FILE"
+# 3. Ensure required GGUF models exist (auto-download if missing)
+if [ "$LLM_ALREADY_RUNNING" = "0" ]; then
+  download_gguf_file "$MODEL_REPO" "$MODEL_FILE"
+fi
+if [ "$START_EMBEDDING" = "1" ] && [ "$EMBED_ALREADY_RUNNING" = "0" ]; then
+  download_gguf_file "$EMBED_MODEL_REPO" "$EMBED_MODEL_FILE"
+fi
 
-# 4. Start llama-server on port 9992 (default)
+MODEL_PATH="$MODEL_DIR/$MODEL_FILE"
+EMBED_MODEL_PATH="$MODEL_DIR/$EMBED_MODEL_FILE"
+
+# 4. Configure runtime environment
 if [ "$MODE" = "cuda" ] || [ "$MODE" = "vulkan" ]; then
   NGL="${NGL:-99}"
 else
@@ -361,7 +415,24 @@ if [ "$MODE" = "cuda" ]; then
 fi
 export LD_LIBRARY_PATH="${EXTRA_LIB_DIRS}:${LD_LIBRARY_PATH:-}"
 
-CMD=(
+EMBED_CMD=(
+  "$LLAMA_BIN"
+  -m "$EMBED_MODEL_PATH"
+  --host "$HOST"
+  --port "$EMBED_PORT"
+  --embedding
+  --pooling mean
+  --rope-scaling yarn
+  --rope-scale 4
+  -c "$EMBED_CTX_SIZE"
+  -b 8192
+  -ub 8192
+  -ngl "$NGL"
+  -np "$EMBED_PARALLEL"
+  -fa "$FLASH_ATTN"
+)
+
+LLM_CMD=(
   "$LLAMA_BIN"
   -m "$MODEL_PATH"
   --host "$HOST"
@@ -374,32 +445,42 @@ CMD=(
   -ctv "$CACHE_TYPE_V"
   --cache-prompt
   --min-p 0.0
+  --reasoning "$REASONING"
   --jinja
-  --embedding
 )
+
+STARTED_EMBED_PID=""
+
+# 5. Start dedicated embedding llama-server (port 9993 by default)
+if [ "$START_EMBEDDING" = "1" ] && [ "$EMBED_ALREADY_RUNNING" = "0" ]; then
+  mkdir -p "$(dirname "$EMBED_LOG_FILE")"
+  echo "[start_llama_server] Starting embedding llama-server ($MODE, $EMBED_MODEL_FILE, -ngl $NGL, -np $EMBED_PARALLEL, -c $EMBED_CTX_SIZE) on http://${HOST}:${EMBED_PORT} ..."
+  nohup "${EMBED_CMD[@]}" >"$EMBED_LOG_FILE" 2>&1 &
+  STARTED_EMBED_PID=$!
+  echo "$STARTED_EMBED_PID" >"$EMBED_PID_FILE"
+  wait_for_port "$EMBED_PORT" "$STARTED_EMBED_PID" "$EMBED_LOG_FILE" "Embedding llama-server"
+fi
+
+# 6. Start chat LLM llama-server (port 9992 by default, --reasoning off)
+if [ "$LLM_ALREADY_RUNNING" = "1" ]; then
+  exit 0
+fi
 
 if [ "$BACKGROUND" = "1" ]; then
   mkdir -p "$(dirname "$LOG_FILE")"
-  echo "[start_llama_server] Starting llama-server in background ($MODE, -ngl $NGL, -np $PARALLEL, -fa $FLASH_ATTN, -ctk $CACHE_TYPE_K, -ctv $CACHE_TYPE_V) on http://${HOST}:${PORT} ..."
-  nohup "${CMD[@]}" >"$LOG_FILE" 2>&1 &
+  echo "[start_llama_server] Starting chat LLM llama-server in background ($MODE, $MODEL_FILE, --reasoning $REASONING, -ngl $NGL, -np $PARALLEL, -fa $FLASH_ATTN, -ctk $CACHE_TYPE_K, -ctv $CACHE_TYPE_V) on http://${HOST}:${PORT} ..."
+  nohup "${LLM_CMD[@]}" >"$LOG_FILE" 2>&1 &
   SERVER_PID=$!
   echo "$SERVER_PID" >"$PID_FILE"
-
-  for _ in $(seq 1 60); do
-    if is_server_running; then
-      echo "[start_llama_server] Ready (PID $SERVER_PID) at http://${HOST}:${PORT} (logs: $LOG_FILE)"
-      exit 0
-    fi
-    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-      echo "Error: llama-server exited unexpectedly. Check log: $LOG_FILE" >&2
-      tail -n 30 "$LOG_FILE" >&2 || true
-      exit 1
-    fi
-    sleep 1
-  done
-  echo "Warning: llama-server (PID $SERVER_PID) is still warming up. Check log: $LOG_FILE"
-  exit 0
+  wait_for_port "$PORT" "$SERVER_PID" "$LOG_FILE" "Chat LLM llama-server"
 else
-  echo "[start_llama_server] Starting llama-server ($MODE, -ngl $NGL, -np $PARALLEL, -fa $FLASH_ATTN, -ctk $CACHE_TYPE_K, -ctv $CACHE_TYPE_V) on http://${HOST}:${PORT} ..."
-  exec "${CMD[@]}"
+  cleanup_embed() {
+    if [ -n "$STARTED_EMBED_PID" ] && kill -0 "$STARTED_EMBED_PID" 2>/dev/null; then
+      echo "[start_llama_server] Stopping embedding llama-server (PID $STARTED_EMBED_PID) ..."
+      kill "$STARTED_EMBED_PID" 2>/dev/null || true
+    fi
+  }
+  trap cleanup_embed EXIT INT TERM
+  echo "[start_llama_server] Starting chat LLM llama-server ($MODE, $MODEL_FILE, --reasoning $REASONING, -ngl $NGL, -np $PARALLEL, -fa $FLASH_ATTN, -ctk $CACHE_TYPE_K, -ctv $CACHE_TYPE_V) on http://${HOST}:${PORT} ..."
+  "${LLM_CMD[@]}"
 fi

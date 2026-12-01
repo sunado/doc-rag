@@ -43,9 +43,9 @@ doc-rag init --device cpu        # or --device cuda
 ```
 Add `C:\path\to\doc_rag` (or `C:\path\to\doc_rag\scripts`) to your Windows User `PATH` to invoke `doc_rag` / `doc_rag.bat` from anywhere.
 
-### 2. Start Local LLM Server (`llama-server`, Default Port `9992`)
+### 2. Start Local LLM & Embedding Servers (`llama-server`, Default Ports `9992` & `9993`)
 
-The launcher automatically downloads prebuilt `llama-server` (into `.tools/llama.cpp/`) and **MiniCPM5-2B-Q4_K_M** GGUF (into `models/`), then starts the server on `http://127.0.0.1:9992` if not already running:
+The launcher automatically downloads prebuilt `llama-server` (into `.tools/llama.cpp/`), **MiniCPM5-2B-Q4_K_M** GGUF, and **nomic-embed-text-v1.5.Q8_0** GGUF (into `models/`), then starts both the chat LLM (`http://127.0.0.1:9992`, `--reasoning off`) and the dedicated embedding server (`http://127.0.0.1:9993`, `--embedding --pooling mean`) if not already running:
 
 **Linux:**
 ```bash
@@ -78,7 +78,7 @@ When indexing or updating `<target_folder>`, `doc_rag` writes scoped sibling fol
 # 1. Estimate indexing time before running (read-only)
 doc_rag check /path/to/my_docs
 
-# 2. Index a document folder (use --no-ocr or --no-llm-kg for faster indexing)
+# 2. Index a document folder (fast heuristic KG by default; pass --llm-kg to extract KG with LLM, or --no-ocr)
 doc_rag index /path/to/my_docs
 
 # 3. Incrementally update after adding, editing, or deleting files

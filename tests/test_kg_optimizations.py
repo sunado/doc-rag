@@ -161,6 +161,7 @@ def test_batching_merges_chunks_dedups_overlap_and_attributes_entities() -> None
     assert combined_sec == "Overview"
 
     cfg = IndexingConfig(
+        extract_kg_with_llm=True,
         kg_batch_chars=3200,
         kg_batch_max_chunks=4,
         kg_compact_schema=True,
@@ -194,6 +195,7 @@ def test_batching_merges_chunks_dedups_overlap_and_attributes_entities() -> None
 
 def test_smart_routing_and_content_hash_cache() -> None:
     cfg = IndexingConfig(
+        extract_kg_with_llm=True,
         kg_smart_routing=True,
         kg_min_chunk_chars=140,
         kg_skip_tables=True,
@@ -248,6 +250,7 @@ def test_smart_routing_and_content_hash_cache() -> None:
 
 def test_parallel_kg_extraction_runs_concurrently() -> None:
     cfg = IndexingConfig(
+        extract_kg_with_llm=True,
         kg_batch_chars=0,  # 1 chunk per batch to create 4 independent batches
         kg_smart_routing=False,
         kg_cache_enabled=False,
@@ -331,6 +334,40 @@ def test_llm_client_retries_without_response_format_on_http_400() -> None:
         client.close()
 
 
+def test_llm_client_disables_thinking_by_default_and_retries_on_http_400() -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if "chat_template_kwargs" in body:
+            return httpx.Response(400, json={"error": "unsupported chat_template_kwargs"})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "clean answer"}}]},
+        )
+
+    cfg = LLMConfig(backend="llama-server", base_url="http://mock-llama/v1")
+    assert cfg.enable_thinking is False
+    client = LLMClient(cfg)
+    client._http.close()
+    client._http = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        resp1 = client.chat(messages=[{"role": "user", "content": "hi"}])
+        assert resp1.content == "clean answer"
+        assert len(seen_payloads) == 2
+        assert seen_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "chat_template_kwargs" not in seen_payloads[1]
+        assert client._chat_template_kwargs_supported is False
+
+        resp2 = client.chat(messages=[{"role": "user", "content": "hi again"}])
+        assert resp2.content == "clean answer"
+        assert len(seen_payloads) == 3
+        assert "chat_template_kwargs" not in seen_payloads[2]
+    finally:
+        client.close()
+
+
 def test_indexer_end_to_end_with_optimized_llm_kg(tmp_path: Path) -> None:
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
@@ -392,6 +429,7 @@ def test_estimator_reflects_kg_optimizations(tmp_path: Path) -> None:
     cfg_unopt.apply_target_sibling_layout(docs_dir)
     cfg_unopt.embedding.provider = "hash"
     cfg_unopt.ocr.enabled = False
+    cfg_unopt.indexing.extract_kg_with_llm = True
     cfg_unopt.indexing.kg_batch_chars = 0
     cfg_unopt.indexing.kg_compact_schema = False
     cfg_unopt.indexing.kg_smart_routing = False
@@ -401,6 +439,7 @@ def test_estimator_reflects_kg_optimizations(tmp_path: Path) -> None:
     cfg_opt.apply_target_sibling_layout(docs_dir)
     cfg_opt.embedding.provider = "hash"
     cfg_opt.ocr.enabled = False
+    cfg_opt.indexing.extract_kg_with_llm = True
 
     est_unopt = estimate_index_time(docs_dir, cfg_unopt, probe=False)
     est_opt = estimate_index_time(docs_dir, cfg_opt, probe=False)

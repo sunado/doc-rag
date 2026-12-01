@@ -32,6 +32,8 @@ cache_type_v = ""
 temperature = 0.2
 # Important for MiniCPM5 on llama.cpp to avoid repetition loops
 min_p = 0.0
+# Disable thinking/reasoning mode by default so MiniCPM5 does not exhaust token budgets on thoughts
+enable_thinking = false
 max_tokens = 2048
 timeout_seconds = 120.0
 # Optional: automatically start llama-server if not already listening
@@ -40,18 +42,18 @@ llama_server_bin = "llama-server"
 
 [embedding]
 # Provider:
-# - "fastembed" (default): local ONNX semantic embeddings (nomic-embed-text-v1.5-Q, 768d, 8192-token context)
+# - "llama-server" (default): dedicated embedding llama-server on port 9993 (started by scripts/start_llama_server.sh with nomic-embed-text-v1.5)
+# - "fastembed": local ONNX semantic embeddings fallback (nomic-embed-text-v1.5-Q, 768d, 8192-token context)
 # - "sentence-transformers": optional PyTorch/HuggingFace local embeddings
-# - "llama-server": calls /v1/embeddings on base_url (e.g. llama-server --embedding)
 # - "hash": zero-dependency local feature-hashing fallback (useful for offline smoke tests)
-provider = "fastembed"
+provider = "llama-server"
+base_url = "http://127.0.0.1:9993/v1"
+api_key = "not-needed"
+model = "nomic-embed-text-v1.5"
 fastembed_model = "nomic-ai/nomic-embed-text-v1.5-Q"
 sentence_transformers_model = "BAAI/bge-base-en-v1.5"
 cache_dir = "models/embeddings"
-base_url = "http://127.0.0.1:9992/v1"
-api_key = "not-needed"
-model = "MiniCPM5-2B-Q4_K_M"
-# Vector dimension (auto-adopted for known fastembed models on new DBs; changing requires re-indexing)
+# Vector dimension (768d for nomic-embed-text-v1.5; changing requires re-indexing)
 dimension = 768
 # If llama-server/sentence-transformers fails, try local fastembed before falling back to hash
 fallback_to_fastembed = true
@@ -96,8 +98,8 @@ scanned_page_min_chars = 40
 [indexing]
 chunk_size = 1000
 chunk_overlap = 150
-# Extract Knowledge Graph entities & relations with LLM
-extract_kg_with_llm = true
+# Use fast local heuristic KG extraction by default (set true or pass --llm-kg to extract KG with LLM)
+extract_kg_with_llm = false
 max_entities_per_chunk = 12
 # Optimization 1: Merge adjacent chunks into one KG LLM call (keeps retrieval chunks at chunk_size)
 kg_batch_chars = 3200
@@ -116,9 +118,10 @@ kg_concurrency = 0
 
 [search]
 top_k = 8
-vector_weight = 0.50
-fts_weight = 0.25
-graph_weight = 0.25
+# Default retrieval: Vector + FTS5 RRF (set graph_weight > 0 e.g. 0.15-0.25 to enable KG traversal)
+vector_weight = 0.67
+fts_weight = 0.33
+graph_weight = 0.0
 graph_hops = 1
 rrf_k = 60
 

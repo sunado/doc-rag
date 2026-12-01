@@ -1,29 +1,37 @@
 <#
 .SYNOPSIS
   Local-first llama.cpp server launcher for Windows:
-    1. Checks if llama-server is already running on Host:Port (default 127.0.0.1:9992)
-    2. Auto-downloads prebuilt llama.cpp Windows release into .tools\llama.cpp if missing
-    3. Auto-downloads MiniCPM5 4-bit GGUF into .\models if missing
-    4. Starts llama-server.exe on default port 9992
+    1. Auto-downloads prebuilt llama.cpp Windows release into .tools\llama.cpp if missing
+    2. Auto-downloads chat LLM (MiniCPM5-2B-Q4_K_M.gguf) + embedding model (nomic-embed-text-v1.5.Q8_0.gguf) into .\models
+    3. Starts dedicated embedding llama-server.exe on EmbedPort (default 9993)
+    4. Starts chat LLM llama-server.exe on Port (default 9992) with reasoning disabled by default (--reasoning off)
 .EXAMPLE
   .\scripts\start_llama_server.ps1 -Mode cpu
   .\scripts\start_llama_server.ps1 -Mode cuda
-  .\scripts\start_llama_server.ps1 -Mode vulkan
+  .\scripts\start_llama_server.ps1 -Mode vulkan -Background
 #>
 param(
     [ValidateSet("cpu", "cuda", "vulkan")]
     [string]$Mode = "cpu",
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 9992,
+    [int]$EmbedPort = 9993,
+    [bool]$StartEmbedding = $true,
     [int]$CtxSize = 0,
     [int]$Parallel = 0,
+    [int]$EmbedCtxSize = 0,
+    [int]$EmbedParallel = 0,
     [ValidateSet("on", "off", "auto")]
     [string]$FlashAttn = "on",
+    [ValidateSet("off", "on", "auto")]
+    [string]$Reasoning = "off",
     [string]$CacheTypeK = "",
     [string]$CacheTypeV = "",
     [string]$CudaVersion = "13",
     [string]$ModelRepo = "openbmb/MiniCPM5-2B-GGUF",
     [string]$ModelFile = "MiniCPM5-2B-Q4_K_M.gguf",
+    [string]$EmbedModelRepo = "nomic-ai/nomic-embed-text-v1.5-GGUF",
+    [string]$EmbedModelFile = "nomic-embed-text-v1.5.Q8_0.gguf",
     [switch]$Background
 )
 
@@ -33,10 +41,11 @@ $ModelDir = Join-Path $ProjectRoot "models"
 $LlamaDir = Join-Path $ProjectRoot ".tools\llama.cpp"
 $ModeLlamaDir = Join-Path $LlamaDir $Mode
 $ModelPath = Join-Path $ModelDir $ModelFile
+$EmbedModelPath = Join-Path $ModelDir $EmbedModelFile
 
-function Test-LlamaRunning {
+function Test-PortRunning([int]$TargetPort) {
     try {
-        $resp = Invoke-WebRequest -Uri "http://${HostAddr}:${Port}/health" -TimeoutSec 2 -UseBasicParsing
+        $resp = Invoke-WebRequest -Uri "http://${HostAddr}:${TargetPort}/health" -TimeoutSec 2 -UseBasicParsing
         return ($resp.StatusCode -eq 200)
     } catch {
         return $false
@@ -78,8 +87,31 @@ function Find-LlamaServer {
     return $null
 }
 
-if (Test-LlamaRunning) {
-    Write-Host "[start_llama_server] llama-server is already running on http://${HostAddr}:${Port}"
+function Ensure-ModelDownloaded([string]$Repo, [string]$FileName, [string]$DestPath) {
+    New-Item -ItemType Directory -Force -Path $ModelDir | Out-Null
+    if (-not (Test-Path $DestPath)) {
+        Write-Host "[start_llama_server] Downloading $Repo/$FileName ..."
+        $hfUrl = "https://huggingface.co/$Repo/resolve/main/$FileName"
+        $partPath = "$DestPath.part"
+        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+            & curl.exe -fL --retry 3 -C - -o $partPath $hfUrl
+        } else {
+            Invoke-WebRequest -Uri $hfUrl -OutFile $partPath
+        }
+        Move-Item -Path $partPath -Destination $DestPath -Force
+    }
+}
+
+$LlmRunning = Test-PortRunning $Port
+$EmbedRunning = if ($StartEmbedding) { Test-PortRunning $EmbedPort } else { $true }
+
+if ($LlmRunning) {
+    Write-Host "[start_llama_server] Chat LLM llama-server is already running on http://${HostAddr}:${Port}"
+}
+if ($StartEmbedding -and $EmbedRunning) {
+    Write-Host "[start_llama_server] Embedding llama-server is already running on http://${HostAddr}:${EmbedPort}"
+}
+if ($LlmRunning -and $EmbedRunning) {
     exit 0
 }
 
@@ -131,17 +163,11 @@ if (-not $LlamaBin) {
     if (-not $LlamaBin) { throw "Failed to locate llama-server.exe after extraction." }
 }
 
-New-Item -ItemType Directory -Force -Path $ModelDir | Out-Null
-if (-not (Test-Path $ModelPath)) {
-    Write-Host "[start_llama_server] Downloading $ModelRepo/$ModelFile ..."
-    $hfUrl = "https://huggingface.co/$ModelRepo/resolve/main/$ModelFile"
-    $partPath = "$ModelPath.part"
-    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe -fL --retry 3 -C - -o $partPath $hfUrl
-    } else {
-        Invoke-WebRequest -Uri $hfUrl -OutFile $partPath
-    }
-    Move-Item -Path $partPath -Destination $ModelPath -Force
+if (-not $LlmRunning) {
+    Ensure-ModelDownloaded $ModelRepo $ModelFile $ModelPath
+}
+if ($StartEmbedding -and -not $EmbedRunning) {
+    Ensure-ModelDownloaded $EmbedModelRepo $EmbedModelFile $EmbedModelPath
 }
 
 $IsGpu = ($Mode -eq "cuda" -or $Mode -eq "vulkan")
@@ -150,6 +176,25 @@ $EffectiveParallel = if ($Parallel -gt 0) { $Parallel } elseif ($IsGpu) { 4 } el
 $EffectiveCtxSize = if ($CtxSize -gt 0) { $CtxSize } elseif ($IsGpu) { 16384 } else { 8192 }
 $EffectiveCacheTypeK = if ($CacheTypeK) { $CacheTypeK } elseif ($IsGpu) { "q8_0" } else { "q4_0" }
 $EffectiveCacheTypeV = if ($CacheTypeV) { $CacheTypeV } elseif ($IsGpu) { "q8_0" } else { "q4_0" }
+$EffectiveEmbedParallel = if ($EmbedParallel -gt 0) { $EmbedParallel } elseif ($IsGpu) { 4 } else { 2 }
+$EffectiveEmbedCtxSize = if ($EmbedCtxSize -gt 0) { $EmbedCtxSize } elseif ($IsGpu) { 32768 } else { 16384 }
+
+$EmbedArgsList = @(
+    "-m", $EmbedModelPath,
+    "--host", $HostAddr,
+    "--port", "$EmbedPort",
+    "--embedding",
+    "--pooling", "mean",
+    "--rope-scaling", "yarn",
+    "--rope-scale", "4",
+    "-c", "$EffectiveEmbedCtxSize",
+    "-b", "8192",
+    "-ub", "8192",
+    "-ngl", "$Ngl",
+    "-np", "$EffectiveEmbedParallel",
+    "-fa", "$FlashAttn"
+)
+
 $ArgsList = @(
     "-m", $ModelPath,
     "--host", $HostAddr,
@@ -162,14 +207,38 @@ $ArgsList = @(
     "-ctv", "$EffectiveCacheTypeV",
     "--cache-prompt",
     "--min-p", "0.0",
-    "--jinja",
-    "--embedding"
+    "--reasoning", "$Reasoning",
+    "--jinja"
 )
 
+$EmbedProc = $null
+if ($StartEmbedding -and -not $EmbedRunning) {
+    Write-Host "[start_llama_server] Starting embedding llama-server ($Mode, $EmbedModelFile, -ngl $Ngl, -np $EffectiveEmbedParallel, -c $EffectiveEmbedCtxSize) on http://${HostAddr}:${EmbedPort} ..."
+    $EmbedProc = Start-Process -FilePath $LlamaBin -ArgumentList $EmbedArgsList -WindowStyle Hidden -PassThru
+    for ($i = 0; $i -lt 60; $i++) {
+        if (Test-PortRunning $EmbedPort) {
+            Write-Host "[start_llama_server] Embedding llama-server ready (PID $($EmbedProc.Id)) at http://${HostAddr}:${EmbedPort}"
+            break
+        }
+        Start-Sleep -Seconds 1
+    }
+}
+
+if ($LlmRunning) {
+    exit 0
+}
+
 if ($Background) {
-    Write-Host "[start_llama_server] Starting llama-server in background ($Mode, -ngl $Ngl, -np $EffectiveParallel, -fa $FlashAttn, -ctk $EffectiveCacheTypeK, -ctv $EffectiveCacheTypeV) on http://${HostAddr}:${Port} ..."
+    Write-Host "[start_llama_server] Starting chat LLM llama-server in background ($Mode, $ModelFile, --reasoning $Reasoning, -ngl $Ngl, -np $EffectiveParallel, -fa $FlashAttn, -ctk $EffectiveCacheTypeK, -ctv $EffectiveCacheTypeV) on http://${HostAddr}:${Port} ..."
     Start-Process -FilePath $LlamaBin -ArgumentList $ArgsList -WindowStyle Hidden
 } else {
-    Write-Host "[start_llama_server] Starting llama-server ($Mode, -ngl $Ngl, -np $EffectiveParallel, -fa $FlashAttn, -ctk $EffectiveCacheTypeK, -ctv $EffectiveCacheTypeV) on http://${HostAddr}:${Port} ..."
-    & $LlamaBin @ArgsList
+    try {
+        Write-Host "[start_llama_server] Starting chat LLM llama-server ($Mode, $ModelFile, --reasoning $Reasoning, -ngl $Ngl, -np $EffectiveParallel, -fa $FlashAttn, -ctk $EffectiveCacheTypeK, -ctv $EffectiveCacheTypeV) on http://${HostAddr}:${Port} ..."
+        & $LlamaBin @ArgsList
+    } finally {
+        if ($EmbedProc -and -not $EmbedProc.HasExited) {
+            Write-Host "[start_llama_server] Stopping embedding llama-server (PID $($EmbedProc.Id)) ..."
+            Stop-Process -Id $EmbedProc.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
 }

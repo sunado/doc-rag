@@ -141,6 +141,7 @@ def test_estimate_is_readonly_and_accurate_across_modes(tmp_path: Path) -> None:
     cfg = AppConfig()
     cfg.apply_target_sibling_layout(docs_dir)
     cfg.embedding.provider = "hash"
+    cfg.indexing.extract_kg_with_llm = True
 
     # Full pipeline (CPU + LLM KG + OCR)
     est_full = estimate_index_time(docs_dir, cfg, probe=False)
@@ -178,6 +179,7 @@ def test_estimate_is_readonly_and_accurate_across_modes(tmp_path: Path) -> None:
     cfg_cuda = AppConfig()
     cfg_cuda.apply_target_sibling_layout(docs_dir)
     cfg_cuda.embedding.provider = "hash"
+    cfg_cuda.indexing.extract_kg_with_llm = True
     cfg_cuda.llm.device = "cuda"
     cfg_cuda.ocr.device = "cuda"
     est_cuda = estimate_index_time(docs_dir, cfg_cuda, probe=False)
@@ -187,6 +189,7 @@ def test_estimate_is_readonly_and_accurate_across_modes(tmp_path: Path) -> None:
     cfg_paddle = AppConfig()
     cfg_paddle.apply_target_sibling_layout(docs_dir)
     cfg_paddle.embedding.provider = "hash"
+    cfg_paddle.indexing.extract_kg_with_llm = True
     cfg_paddle.ocr.engine = "paddleocr"
     est_paddle = estimate_index_time(docs_dir, cfg_paddle, probe=False)
     assert est_full.ocr_seconds < est_paddle.ocr_seconds
@@ -242,6 +245,7 @@ def test_live_probe_calibrates_llm_throughput(tmp_path: Path) -> None:
     cfg = AppConfig()
     cfg.apply_target_sibling_layout(docs_dir)
     cfg.embedding.provider = "hash"
+    cfg.indexing.extract_kg_with_llm = True
     cfg.ocr.enabled = False
 
     slow_stub = StubProbedLLMClient(gen_tps=20.0, prompt_tps=100.0)

@@ -15,6 +15,22 @@ from doc_rag.models import ChunkRecord, EntityItem, RelationItem
 
 SCHEMA_VERSION = "1"
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
+_FTS_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "and", "or", "but", "if", "then", "else", "when",
+        "at", "by", "for", "with", "about", "against", "between", "into",
+        "through", "during", "before", "after", "above", "below", "to", "from",
+        "up", "down", "in", "out", "on", "off", "over", "under", "again",
+        "further", "once", "here", "there", "where", "why", "how", "all",
+        "any", "both", "each", "few", "more", "most", "other", "some", "such",
+        "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very",
+        "can", "will", "just", "should", "now", "is", "are", "was", "were",
+        "be", "been", "being", "have", "has", "had", "do", "does", "did",
+        "what", "which", "who", "whom", "this", "that", "these", "those",
+        "of", "as", "it", "its", "their", "they", "them", "we", "our", "you",
+        "your",
+    }
+)
 
 
 def serialize_f32(vector: list[float]) -> bytes:
@@ -26,15 +42,23 @@ def _safe_fts_query(query: str) -> str:
     tokens = _FTS_TOKEN_RE.findall(query)
     if not tokens:
         return ""
-    # Deduplicate while preserving order, quote each token for safe FTS5 matching
-    seen: set[str] = set()
-    unique: list[str] = []
+    # Deduplicate while preserving order, stripping common English stopwords and 1-char ASCII
+    # tokens so FTS5 avoids scanning every document for "the"/"in"/"of".
+    seen_filtered: set[str] = set()
+    filtered: list[str] = []
+    seen_all: set[str] = set()
+    all_unique: list[str] = []
     for tok in tokens:
         low = tok.lower()
-        if low not in seen:
-            seen.add(low)
-            unique.append(f'"{tok}"')
-    return " OR ".join(unique[:16])
+        if low not in seen_all:
+            seen_all.add(low)
+            all_unique.append(f'"{tok}"')
+        is_ascii_single = len(low) < 2 and low.isascii()
+        if low not in seen_filtered and low not in _FTS_STOPWORDS and not is_ascii_single:
+            seen_filtered.add(low)
+            filtered.append(f'"{tok}"')
+    chosen = filtered if filtered else all_unique
+    return " OR ".join(chosen[:16])
 
 
 class KnowledgeGraphStore:
@@ -52,6 +76,11 @@ class KnowledgeGraphStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        try:
+            conn.execute("PRAGMA mmap_size = 268435456;")
+        except sqlite3.DatabaseError:
+            pass
         conn.enable_load_extension(True)
         sqlite_vec.load(conn)
         conn.enable_load_extension(False)
@@ -171,6 +200,23 @@ class KnowledgeGraphStore:
                 USING fts5(content, section_title, file_name, position_label)
                 """
             )
+            self.conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS fts_entities
+                USING fts5(name, normalized_name, description)
+                """
+            )
+            # Auto-backfill fts_entities for existing databases without requiring re-indexing
+            ent_cnt = int(self.conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
+            if ent_cnt > 0:
+                fts_ent_cnt = int(self.conn.execute("SELECT COUNT(*) FROM fts_entities").fetchone()[0])
+                if fts_ent_cnt == 0:
+                    self.conn.execute(
+                        """
+                        INSERT INTO fts_entities(rowid, name, normalized_name, description)
+                        SELECT id, name, normalized_name, description FROM entities
+                        """
+                    )
 
     def vec_version(self) -> str:
         row = self.conn.execute("SELECT vec_version() AS v").fetchone()
@@ -241,6 +287,7 @@ class KnowledgeGraphStore:
         for row in orphan_rows:
             eid = int(row["id"])
             self.conn.execute("DELETE FROM vec_entities WHERE rowid = ?", (eid,))
+            self.conn.execute("DELETE FROM fts_entities WHERE rowid = ?", (eid,))
             self.conn.execute("DELETE FROM entities WHERE id = ?", (eid,))
 
     def delete_document_by_path(self, file_path: str) -> bool:
@@ -298,7 +345,7 @@ class KnowledgeGraphStore:
                     return entity_id_cache[norm]
 
                 row = self.conn.execute(
-                    "SELECT id, description FROM entities WHERE normalized_name = ?",
+                    "SELECT id, name, description FROM entities WHERE normalized_name = ?",
                     (norm,),
                 ).fetchone()
                 if row is not None:
@@ -307,6 +354,11 @@ class KnowledgeGraphStore:
                         self.conn.execute(
                             "UPDATE entities SET description = ? WHERE id = ?",
                             (ent.description, eid),
+                        )
+                        self.conn.execute("DELETE FROM fts_entities WHERE rowid = ?", (eid,))
+                        self.conn.execute(
+                            "INSERT INTO fts_entities(rowid, name, normalized_name, description) VALUES (?, ?, ?, ?)",
+                            (eid, str(row["name"]), norm, ent.description),
                         )
                     entity_id_cache[norm] = eid
                     return eid
@@ -319,6 +371,10 @@ class KnowledgeGraphStore:
                     (ent.name, norm, ent.entity_type, ent.description),
                 )
                 eid = int(ecur.lastrowid)
+                self.conn.execute(
+                    "INSERT INTO fts_entities(rowid, name, normalized_name, description) VALUES (?, ?, ?, ?)",
+                    (eid, ent.name, norm, ent.description),
+                )
                 vec = entity_embeddings.get(norm)
                 if vec is not None:
                     self.conn.execute(
@@ -428,55 +484,61 @@ class KnowledgeGraphStore:
         return [(int(r["rowid"]), float(r["distance"])) for r in rows]
 
     def search_entities_by_text(self, query_text: str, limit: int = 10) -> list[int]:
-        """Find entities whose normalized name appears as whole word(s) in query or matches query tokens."""
-        tokens = [t.lower() for t in _FTS_TOKEN_RE.findall(query_text) if len(t) >= 2]
-        if not tokens:
+        """Find entities matching query text using the `fts_entities` FTS5 index."""
+        fts_q = _safe_fts_query(query_text)
+        if not fts_q:
             return []
+        tokens = [t.lower() for t in _FTS_TOKEN_RE.findall(query_text) if len(t) >= 2]
         token_set = set(tokens)
-        matched: list[int] = []
-        seen: set[int] = set()
-
-        # Prefer longer, more specific entity names matched on word boundaries (prevents
-        # 2-letter entities like "hr"/"la"/"in" from matching inside "threat"/"explain").
         q_low = query_text.lower()
-        rows = self.conn.execute("SELECT id, normalized_name FROM entities").fetchall()
+
+        cand_limit = max(limit * 6, 48)
+        rows = self.conn.execute(
+            """
+            SELECT rowid AS id, normalized_name, bm25(fts_entities) AS score
+            FROM fts_entities
+            WHERE fts_entities MATCH ?
+            ORDER BY score
+            LIMIT ?
+            """,
+            (fts_q, cand_limit),
+        ).fetchall()
+
+        if not rows:
+            return []
+
+        # Prioritize longer, exact word-boundary entity matches in the query, then fill with BM25 matches
         exact_candidates: list[tuple[int, int]] = []
+        bm25_fallback: list[int] = []
         for r in rows:
             eid = int(r["id"])
             ename = str(r["normalized_name"])
-            if len(ename) < 2:
-                continue
-            if ename in token_set:
+            if len(ename) >= 2 and (
+                ename in token_set
+                or (
+                    len(ename) >= 3
+                    and re.search(rf"(?<![A-Za-z0-9_]){re.escape(ename)}(?![A-Za-z0-9_])", q_low)
+                )
+            ):
                 exact_candidates.append((len(ename), eid))
-            elif len(ename) >= 3 and re.search(rf"(?<![A-Za-z0-9_]){re.escape(ename)}(?![A-Za-z0-9_])", q_low):
-                exact_candidates.append((len(ename), eid))
+            else:
+                bm25_fallback.append(eid)
 
         exact_candidates.sort(key=lambda item: item[0], reverse=True)
+        matched: list[int] = []
+        seen: set[int] = set()
         for _elen, eid in exact_candidates:
             if eid not in seen:
                 seen.add(eid)
                 matched.append(eid)
                 if len(matched) >= limit:
                     return matched
-
-        # Substring fallback for remaining slots (longest informative tokens first)
-        informative_tokens = sorted(
-            (t for t in token_set if len(t) >= 4),
-            key=len,
-            reverse=True,
-        )
-        for tok in informative_tokens[:6]:
-            sub_rows = self.conn.execute(
-                "SELECT id FROM entities WHERE normalized_name LIKE ? LIMIT ?",
-                (f"%{tok}%", limit),
-            ).fetchall()
-            for r in sub_rows:
-                eid = int(r["id"])
-                if eid not in seen:
-                    seen.add(eid)
-                    matched.append(eid)
-                    if len(matched) >= limit:
-                        return matched
+        for eid in bm25_fallback:
+            if eid not in seen:
+                seen.add(eid)
+                matched.append(eid)
+                if len(matched) >= limit:
+                    return matched
         return matched
 
     def search_fts_chunks(self, query_text: str, top_k: int = 20) -> list[tuple[int, float]]:

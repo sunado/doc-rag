@@ -134,7 +134,11 @@ def cmd_index(
     device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
     force: bool = typer.Option(False, "--force", "-f", help="Force re-converting and re-indexing all files."),
     no_ocr: bool = typer.Option(False, "--no-ocr", help="Skip PaddleOCR image parsing."),
-    no_llm_kg: bool = typer.Option(False, "--no-llm-kg", help="Use fast local heuristic KG extraction instead of LLM."),
+    llm_kg: Optional[bool] = typer.Option(
+        None,
+        "--llm-kg/--no-llm-kg",
+        help="Enable/disable LLM-based KG extraction (default: off, fast local heuristic KG).",
+    ),
     kg_workers: Optional[int] = typer.Option(
         None,
         "--kg-workers",
@@ -145,8 +149,8 @@ def cmd_index(
     cfg = _load_cfg(config, target_folder=folder, data_dir=data_dir, db_path=db, temp_dir=temp_dir, device=device)
     if no_ocr:
         cfg.ocr.enabled = False
-    if no_llm_kg:
-        cfg.indexing.extract_kg_with_llm = False
+    if llm_kg is not None:
+        cfg.indexing.extract_kg_with_llm = llm_kg
     if kg_workers is not None:
         cfg.indexing.kg_concurrency = max(1, kg_workers)
 
@@ -351,7 +355,11 @@ def cmd_check(
     device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
     force: bool = typer.Option(False, "--force", "-f", help="Estimate as if re-indexing all files (--force)."),
     no_ocr: bool = typer.Option(False, "--no-ocr", help="Estimate without PaddleOCR image parsing."),
-    no_llm_kg: bool = typer.Option(False, "--no-llm-kg", help="Estimate using fast local heuristic KG extraction."),
+    llm_kg: Optional[bool] = typer.Option(
+        None,
+        "--llm-kg/--no-llm-kg",
+        help="Estimate with/without LLM-based KG extraction (default: off, fast local heuristic KG).",
+    ),
     kg_workers: Optional[int] = typer.Option(
         None,
         "--kg-workers",
@@ -369,8 +377,8 @@ def cmd_check(
     cfg = _load_cfg(config, target_folder=folder, data_dir=data_dir, db_path=db, temp_dir=temp_dir, device=device)
     if no_ocr:
         cfg.ocr.enabled = False
-    if no_llm_kg:
-        cfg.indexing.extract_kg_with_llm = False
+    if llm_kg is not None:
+        cfg.indexing.extract_kg_with_llm = llm_kg
     if kg_workers is not None:
         cfg.indexing.kg_concurrency = max(1, kg_workers)
 
@@ -403,7 +411,11 @@ def cmd_update(
     device: Optional[str] = typer.Option(None, "--device", help="Override device: cpu or cuda."),
     keep_deleted: bool = typer.Option(False, "--keep-deleted", help="Do not prune deleted files from KG."),
     no_ocr: bool = typer.Option(False, "--no-ocr", help="Skip PaddleOCR image parsing."),
-    no_llm_kg: bool = typer.Option(False, "--no-llm-kg", help="Use fast heuristic KG extraction."),
+    llm_kg: Optional[bool] = typer.Option(
+        None,
+        "--llm-kg/--no-llm-kg",
+        help="Enable/disable LLM-based KG extraction (default: off, fast heuristic KG).",
+    ),
     kg_workers: Optional[int] = typer.Option(
         None,
         "--kg-workers",
@@ -414,8 +426,8 @@ def cmd_update(
     cfg = _load_cfg(config, target_folder=folder, data_dir=data_dir, db_path=db, temp_dir=temp_dir, device=device)
     if no_ocr:
         cfg.ocr.enabled = False
-    if no_llm_kg:
-        cfg.indexing.extract_kg_with_llm = False
+    if llm_kg is not None:
+        cfg.indexing.extract_kg_with_llm = llm_kg
     if kg_workers is not None:
         cfg.indexing.kg_concurrency = max(1, kg_workers)
 
@@ -859,14 +871,15 @@ n_gpu_layers = {ngl}
 context_size = 8192
 temperature = 0.2
 min_p = 0.0
+enable_thinking = false
 max_tokens = 2048
 
 [embedding]
-provider = "fastembed"
+provider = "llama-server"
+base_url = "http://127.0.0.1:9993/v1"
+model = "nomic-embed-text-v1.5"
 fastembed_model = "nomic-ai/nomic-embed-text-v1.5-Q"
 cache_dir = "models/embeddings"
-base_url = "http://127.0.0.1:9992/v1"
-model = "MiniCPM5-2B-Q4_K_M"
 dimension = 768
 fallback_to_fastembed = true
 fallback_to_hash = true
@@ -894,7 +907,7 @@ extract_pdf_embedded_images = false
 [indexing]
 chunk_size = 1000
 chunk_overlap = 150
-extract_kg_with_llm = true
+extract_kg_with_llm = false
 max_entities_per_chunk = 12
 kg_batch_chars = 3200
 kg_batch_max_chunks = 4
@@ -909,9 +922,9 @@ kg_concurrency = 0
 
 [search]
 top_k = 8
-vector_weight = 0.50
-fts_weight = 0.25
-graph_weight = 0.25
+vector_weight = 0.67
+fts_weight = 0.33
+graph_weight = 0.0
 graph_hops = 1
 
 [mcp]
@@ -952,17 +965,27 @@ def cmd_doctor(
     except Exception as exc:
         tbl.add_row("sqlite-vec", "[red]MISSING[/red]", str(exc))
 
-    # 2. llama.cpp server & binary
+    # 2. llama.cpp chat LLM server & binary
     llama_bin = shutil.which(cfg.llm.llama_server_bin)
     with LLMClient(cfg.llm) as llm:
         ok, msg = llm.health_check()
     tbl.add_row(
         "llama.cpp LLM",
         "[green]OK[/green]" if ok else "[yellow]OFFLINE[/yellow]",
-        f"{msg} (binary: {llama_bin or 'not on PATH'})",
+        f"{msg} (thinking={'on' if cfg.llm.enable_thinking else 'off'}, binary: {llama_bin or 'not on PATH'})",
     )
 
-    # 3. Local semantic embeddings (FastEmbed ONNX / SentenceTransformers)
+    # 3. Embedding server / local FastEmbed fallback
+    if cfg.embedding.provider == "llama-server":
+        embed_probe_cfg = cfg.llm.model_copy(update={"base_url": cfg.embedding.base_url})
+        with LLMClient(embed_probe_cfg) as emb_srv:
+            emb_ok, emb_msg = emb_srv.health_check()
+        tbl.add_row(
+            "Embedding Server",
+            "[green]OK[/green]" if emb_ok else "[yellow]OFFLINE[/yellow]",
+            f"{emb_msg} (model={cfg.embedding.model}, dim={cfg.embedding.dimension})",
+        )
+
     try:
         import importlib.metadata as importlib_metadata
         import fastembed  # type: ignore[import-not-found]  # noqa: F401
@@ -974,7 +997,7 @@ def cmd_doctor(
         tbl.add_row(
             "Local Embeddings",
             "[green]OK[/green]",
-            f"fastembed {fe_ver} (provider={cfg.embedding.provider}, model={cfg.embedding.fastembed_model}, dim={cfg.embedding.dimension})",
+            f"fastembed {fe_ver} (provider={cfg.embedding.provider}, fallback_model={cfg.embedding.fastembed_model}, dim={cfg.embedding.dimension})",
         )
     except ImportError:
         tbl.add_row(

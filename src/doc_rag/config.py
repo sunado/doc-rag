@@ -40,6 +40,8 @@ class LLMConfig(BaseModel):
     temperature: float = 0.2
     # MiniCPM5 recommends min_p=0.0 on llama.cpp to avoid repetition loops
     min_p: float = 0.0
+    # Disable thinking/reasoning mode by default (prevents token budget exhaustion on MiniCPM5)
+    enable_thinking: bool = False
     max_tokens: int = 2048
     timeout_seconds: float = 120.0
     auto_start_server: bool = False
@@ -67,10 +69,10 @@ class LLMConfig(BaseModel):
 
 
 class EmbeddingConfig(BaseModel):
-    provider: Literal["fastembed", "llama-server", "sentence-transformers", "hash"] = "fastembed"
-    base_url: str = "http://127.0.0.1:9992/v1"
+    provider: Literal["fastembed", "llama-server", "sentence-transformers", "hash"] = "llama-server"
+    base_url: str = "http://127.0.0.1:9993/v1"
     api_key: str = "not-needed"
-    model: str = "MiniCPM5-2B-Q4_K_M"
+    model: str = "nomic-embed-text-v1.5"
     fastembed_model: str = "nomic-ai/nomic-embed-text-v1.5-Q"
     sentence_transformers_model: str = "BAAI/bge-base-en-v1.5"
     cache_dir: str = "models/embeddings"
@@ -110,7 +112,7 @@ class ConverterConfig(BaseModel):
 class IndexingConfig(BaseModel):
     chunk_size: int = 1000
     chunk_overlap: int = 150
-    extract_kg_with_llm: bool = True
+    extract_kg_with_llm: bool = False
     max_entities_per_chunk: int = 12
     # Batch adjacent chunks into one KG LLM call (keeps retrieval chunks small for exact citations)
     kg_batch_chars: int = 3200
@@ -137,9 +139,9 @@ class IndexingConfig(BaseModel):
 
 class SearchConfig(BaseModel):
     top_k: int = 8
-    vector_weight: float = 0.50
-    fts_weight: float = 0.25
-    graph_weight: float = 0.25
+    vector_weight: float = 0.67
+    fts_weight: float = 0.33
+    graph_weight: float = 0.0
     graph_hops: int = 1
     rrf_k: int = 60
 
@@ -240,6 +242,7 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_LLM_BASE_URL": ("llm", "base_url"),
         "DOC_RAG_LLM_MODEL": ("llm", "model"),
         "DOC_RAG_LLM_MODEL_PATH": ("llm", "model_path"),
+        "DOC_RAG_LLM_ENABLE_THINKING": ("llm", "enable_thinking"),
         "DOC_RAG_DEVICE": ("llm", "device"),
         "DOC_RAG_EMBEDDING_PROVIDER": ("embedding", "provider"),
         "DOC_RAG_EMBEDDING_BASE_URL": ("embedding", "base_url"),
@@ -254,6 +257,7 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_OCR_RETRY_LLM_BASE_URL": ("ocr", "retry_llm_base_url"),
         "DOC_RAG_KG_CONCURRENCY": ("indexing", "kg_concurrency"),
         "DOC_RAG_KG_BATCH_CHARS": ("indexing", "kg_batch_chars"),
+        "DOC_RAG_SEARCH_GRAPH_WEIGHT": ("search", "graph_weight"),
     }
     for env_key, (section, field_name) in mapping.items():
         val = os.environ.get(env_key)

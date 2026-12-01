@@ -114,15 +114,16 @@ When operating on `<parent>/<target_folder>` (unless overridden via `--data-dir`
    - Splits converted Markdown by `chunk_size=1000`, `chunk_overlap=150`, never mixing different `doc_rag:loc` pages/sheets in one chunk.
    - Records `SourcePosition(file_path, file_name, page_or_sheet, section_title, start_line, end_line, char_start, char_end)` for exact citations.
 6. **KG Extraction (`kg/extractor.py`)**:
-   - Four built-in throughput optimizations:
+   - Defaults to fast local heuristic KG extraction (`extract_kg_with_llm=False`, override with `--llm-kg`).
+   - When `--llm-kg` is enabled, four built-in throughput optimizations apply:
      1. **Window batching**: merges up to `kg_batch_max_chunks=4` / `kg_batch_chars=3200` adjacent chunks into one LLM call while mapping entities/relations back to individual chunks.
      2. **Compact JSON tuple schema**: `{"e":[["Name","TYPE"]],"r":[["Source","RELATION","Target"]]}` with `response_format={"type":"json_schema", ...}` (`kg_max_tokens=384`). `LLMClient` automatically retries without `response_format` if a server returns HTTP 400.
      3. **Smart hybrid routing + SHA-256 content cache**: very short (`<140` chars) or dense table chunks route to `extract_kg_heuristic()`, and duplicate chunk texts reuse cached KG results.
      4. **Concurrency**: `ThreadPoolExecutor` (`kg_concurrency=0` → auto: `4` on CUDA `llama-server`, `1` on CPU or `llama-cpp-python`).
    - Falls back to `extract_kg_heuristic()` if `extract_kg_with_llm=False` or if the LLM is offline/fails.
 7. **Embeddings (`llm/client.py:EmbeddingClient`)**:
-   - Default provider: `fastembed` (`nomic-ai/nomic-embed-text-v1.5-Q`, 768d, cached in `models/embeddings`, asymmetric `passage_embed` / `query_embed`).
-   - Also supports `sentence-transformers`, `llama-server` (`/v1/embeddings`), and deterministic local `hash` fallback.
+   - Default provider: `llama-server` (`http://127.0.0.1:9993/v1`, `nomic-embed-text-v1.5.Q8_0.gguf`, 768d, `--pooling mean --rope-scaling yarn --rope-scale 4`), launched automatically alongside the chat LLM by `scripts/start_llama_server.{sh,ps1}`.
+   - Falls back automatically to local `fastembed` (`nomic-ai/nomic-embed-text-v1.5-Q`, 768d, cached in `models/embeddings`) and deterministic `hash` if the embedding server is offline. Also supports `sentence-transformers`.
    - On a brand-new DB, `DocumentIndexer` adopts the embedding model's native dimension; on an existing DB, `KnowledgeGraphStore` locks `embedding_dim` to the value stored in `meta` to prevent vector dimension mismatches.
 
 ### 3.3 SQLite + `sqlite-vec` Schema (`kg/store.py`)
@@ -137,17 +138,18 @@ WAL mode + foreign keys enabled; `SCHEMA_VERSION = "1"`.
 - **Virtual tables**:
   - `vec_chunks USING vec0(embedding float[dim])` (rowid = `chunks.id`)
   - `vec_entities USING vec0(embedding float[dim])` (rowid = `entities.id`)
-  - `fts_chunks USING fts5(content, section_title, file_name, position_label)` (rowid = `chunks.id`)
-- Deleting/re-upserting a document cleans `vec_chunks`, `fts_chunks`, cascading relational rows, and prunes orphan `entities` + `vec_entities`.
+  - `fts_chunks USING fts5(content, section_title, file_name, position_label)` (rowid = `chunks.id`; `_safe_fts_query` strips English stopwords for ~8.7x faster BM25)
+  - `fts_entities USING fts5(name, normalized_name, description)` (rowid = `entities.id`; auto-backfilled on existing DBs for `< 1 ms` `search_entities_by_text`)
+- Deleting/re-upserting a document cleans `vec_chunks`, `fts_chunks`, cascading relational rows, and prunes orphan `entities` + `vec_entities` + `fts_entities`.
 
 ### 3.4 Hybrid Search (`search/hybrid.py`)
-1. Embeds query (`embed_query`).
-2. Runs 3 retrieval signals (candidate pool `max(top_k * 3, 20)`):
-   - Dense vector search on `vec_chunks` (`vector_weight = 0.50`)
-   - Lexical BM25 search on `fts_chunks` (`fts_weight = 0.25`)
-   - KG seed match (text + `vec_entities`) → N-hop `expand_graph()` (`graph_hops = 1`, `graph_weight = 0.25`)
+1. Embeds query (`embed_query`) when `vector_weight > 0` or `graph_weight > 0`.
+2. Runs active retrieval signals (candidate pool `max(top_k * 3, 20)`):
+   - Dense vector search on `vec_chunks` (`vector_weight = 0.67`, default)
+   - Lexical BM25 search on `fts_chunks` (`fts_weight = 0.33`, default)
+   - Optional KG seed match (text + `vec_entities`) → N-hop `expand_graph()` (`graph_hops = 1`, `graph_weight = 0.0` default — completely skipped when `graph_weight == 0` for ~45 ms retrieval)
 3. Combines via weighted Reciprocal Rank Fusion (`rrf_k = 60`).
-4. Synthesizes cited answer via `LLMClient.chat(temperature=0.1)`, or falls back to extractive top passage if `--no-llm` or server offline.
+4. Synthesizes cited answer via `LLMClient.chat(temperature=0.1)` (with thinking disabled by default via `enable_thinking=False`), or falls back to extractive top passage if `--no-llm` or server offline.
 
 ### 3.5 CLI Commands (`cli.py`)
 | Command | Purpose |
@@ -200,10 +202,10 @@ Config loads in order: `AppConfig` defaults → TOML (`--config` or `./doc_rag.t
 - Indexing: `DOC_RAG_KG_CONCURRENCY`, `DOC_RAG_KG_BATCH_CHARS`
 
 ### Important Hardware & Script Details
-- **MiniCPM5 on `llama.cpp`**: Always pass `--min-p 0.0` (configured by default in `LLMConfig` and `start_llama_server.{sh,ps1}`) to prevent repetition loops.
-- **`start_llama_server.{sh,ps1}` defaults**: Port `9992`, `--jinja`, `--embedding`, `--cache-prompt`, `-fa on`.
-  - `cpu`: `-ngl 0`, `-np 1`, `-c 8192`, `-ctk q4_0`, `-ctv q4_0`
-  - `cuda` / `vulkan`: `-ngl 99`, `-np 4`, `-c 16384`, `-ctk q8_0`, `-ctv q8_0` (`CUDA_VERSION=13` default)
+- **MiniCPM5 on `llama.cpp`**: Always pass `--min-p 0.0` and `--reasoning off` (configured by default in `LLMConfig` with `enable_thinking=False` and in `start_llama_server.{sh,ps1}`) to prevent repetition loops and thinking-token budget exhaustion.
+- **`start_llama_server.{sh,ps1}` defaults**: Starts two servers — Chat LLM on port `9992` (`MiniCPM5-2B-Q4_K_M`, `--reasoning off`, `--jinja`, `--cache-prompt`, `-fa on`) and dedicated Embedding server on port `9993` (`nomic-embed-text-v1.5.Q8_0`, `--embedding --pooling mean --rope-scaling yarn --rope-scale 4 -b 8192 -ub 8192`).
+  - `cpu`: LLM `-ngl 0 -np 1 -c 8192 -ctk q4_0 -ctv q4_0`; Embed `-ngl 0 -np 2 -c 16384`
+  - `cuda` / `vulkan`: LLM `-ngl 99 -np 4 -c 16384 -ctk q8_0 -ctv q8_0`; Embed `-ngl 99 -np 4 -c 32768` (`CUDA_VERSION=13` default)
 - **Corporate Proxies / Root CA**: `setup_rag.sh`, `doc_rag.sh`, and `start_llama_server.sh` automatically detect system CA bundles (`/etc/ssl/certs/ca-certificates.crt`, etc.) and export `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `UV_NATIVE_TLS=true`.
 - **PaddlePaddle CPU Crash Workaround**: `doc_rag.sh`, `doc_rag.bat`, and `setup_rag.sh` default `PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT=0` and `FLAGS_use_mkldnn=0` to avoid PaddlePaddle 3.3.x PIR/oneDNN crashes on Linux/Debian 13.
 

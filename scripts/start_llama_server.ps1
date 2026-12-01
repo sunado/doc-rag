@@ -2,7 +2,7 @@
 .SYNOPSIS
   Local-first llama.cpp server launcher for Windows:
     1. Auto-downloads prebuilt llama.cpp Windows release into .tools\llama.cpp if missing
-    2. Auto-downloads chat LLM (MiniCPM5-2B-Q4_K_M.gguf) + embedding model (nomic-embed-text-v1.5.Q8_0.gguf) into .\models
+    2. Auto-downloads chat LLM (MiniCPM5-2B-Q4_K_M.gguf) + embedding model (nomic-embed-text-v2-moe.Q8_0.gguf) into .\models
     3. Starts dedicated embedding llama-server.exe on EmbedPort (default 9993)
     4. Starts chat LLM llama-server.exe on Port (default 9992) with reasoning disabled by default (--reasoning off)
 .EXAMPLE
@@ -21,6 +21,7 @@ param(
     [int]$Parallel = 0,
     [int]$EmbedCtxSize = 0,
     [int]$EmbedParallel = 0,
+    [int]$EmbedUbatch = 512,
     [ValidateSet("on", "off", "auto")]
     [string]$FlashAttn = "on",
     [ValidateSet("off", "on", "auto")]
@@ -30,8 +31,8 @@ param(
     [string]$CudaVersion = "13",
     [string]$ModelRepo = "openbmb/MiniCPM5-2B-GGUF",
     [string]$ModelFile = "MiniCPM5-2B-Q4_K_M.gguf",
-    [string]$EmbedModelRepo = "nomic-ai/nomic-embed-text-v1.5-GGUF",
-    [string]$EmbedModelFile = "nomic-embed-text-v1.5.Q8_0.gguf",
+    [string]$EmbedModelRepo = "nomic-ai/nomic-embed-text-v2-moe-GGUF",
+    [string]$EmbedModelFile = "nomic-embed-text-v2-moe.Q8_0.gguf",
     [switch]$Background
 )
 
@@ -177,7 +178,7 @@ $EffectiveCtxSize = if ($CtxSize -gt 0) { $CtxSize } elseif ($IsGpu) { 16384 } e
 $EffectiveCacheTypeK = if ($CacheTypeK) { $CacheTypeK } elseif ($IsGpu) { "q8_0" } else { "q4_0" }
 $EffectiveCacheTypeV = if ($CacheTypeV) { $CacheTypeV } elseif ($IsGpu) { "q8_0" } else { "q4_0" }
 $EffectiveEmbedParallel = if ($EmbedParallel -gt 0) { $EmbedParallel } elseif ($IsGpu) { 4 } else { 2 }
-$EffectiveEmbedCtxSize = if ($EmbedCtxSize -gt 0) { $EmbedCtxSize } elseif ($IsGpu) { 32768 } else { 16384 }
+$EffectiveEmbedCtxSize = if ($EmbedCtxSize -gt 0) { $EmbedCtxSize } elseif ($IsGpu) { 2048 } else { 1024 }
 
 $EmbedArgsList = @(
     "-m", $EmbedModelPath,
@@ -185,11 +186,9 @@ $EmbedArgsList = @(
     "--port", "$EmbedPort",
     "--embedding",
     "--pooling", "mean",
-    "--rope-scaling", "yarn",
-    "--rope-scale", "4",
     "-c", "$EffectiveEmbedCtxSize",
-    "-b", "8192",
-    "-ub", "8192",
+    "-b", "$EmbedUbatch",
+    "-ub", "$EmbedUbatch",
     "-ngl", "$Ngl",
     "-np", "$EffectiveEmbedParallel",
     "-fa", "$FlashAttn"

@@ -42,18 +42,18 @@ llama_server_bin = "llama-server"
 
 [embedding]
 # Provider:
-# - "llama-server" (default): dedicated embedding llama-server on port 9993 (started by scripts/start_llama_server.sh with nomic-embed-text-v1.5)
-# - "fastembed": local ONNX semantic embeddings fallback (nomic-embed-text-v1.5-Q, 768d, 8192-token context)
+# - "llama-server" (default): dedicated embedding llama-server on port 9993 (started by scripts/start_llama_server.sh with nomic-embed-text-v2-moe, multilingual ~100 langs, 768d, 512-token context)
+# - "fastembed": local ONNX semantic embeddings fallback (nomic-embed-text-v1.5-Q, 768d)
 # - "sentence-transformers": optional PyTorch/HuggingFace local embeddings
 # - "hash": zero-dependency local feature-hashing fallback (useful for offline smoke tests)
 provider = "llama-server"
 base_url = "http://127.0.0.1:9993/v1"
 api_key = "not-needed"
-model = "nomic-embed-text-v1.5"
+model = "nomic-embed-text-v2-moe"
 fastembed_model = "nomic-ai/nomic-embed-text-v1.5-Q"
 sentence_transformers_model = "BAAI/bge-base-en-v1.5"
 cache_dir = "models/embeddings"
-# Vector dimension (768d for nomic-embed-text-v1.5; changing requires re-indexing)
+# Vector dimension (768d for nomic-embed-text-v2-moe; changing requires re-indexing)
 dimension = 768
 # If llama-server/sentence-transformers fails, try local fastembed before falling back to hash
 fallback_to_fastembed = true
@@ -96,8 +96,8 @@ pdf_render_dpi = 200
 scanned_page_min_chars = 40
 
 [indexing]
-chunk_size = 1000
-chunk_overlap = 150
+chunk_size = 600
+chunk_overlap = 100
 # Use fast local heuristic KG extraction by default (set true or pass --llm-kg to extract KG with LLM)
 extract_kg_with_llm = false
 max_entities_per_chunk = 12

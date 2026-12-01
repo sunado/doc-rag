@@ -14,8 +14,8 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 def chunk_markdown_document(
     markdown: str,
     source_path: Path,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 150,
+    chunk_size: int = 600,
+    chunk_overlap: int = 100,
 ) -> list[ChunkRecord]:
     """Split converted Markdown into overlapping chunks with exact positional metadata."""
     file_path_str = normalize_file_path(source_path)

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Local-first llama.cpp server launcher for doc-rag:
 #   1. Auto-downloads prebuilt llama-server into ./.tools/llama.cpp if not installed
-#   2. Auto-downloads chat LLM (MiniCPM5-2B-Q4_K_M.gguf) + embedding model (nomic-embed-text-v1.5.Q8_0.gguf) into ./models
+#   2. Auto-downloads chat LLM (MiniCPM5-2B-Q4_K_M.gguf) + embedding model (nomic-embed-text-v2-moe.Q8_0.gguf) into ./models
 #   3. Starts dedicated embedding llama-server on HOST:EMBED_PORT (default 127.0.0.1:9993)
 #   4. Starts chat LLM llama-server on HOST:PORT (default 127.0.0.1:9992) with reasoning disabled by default (--reasoning off)
 #
@@ -16,8 +16,8 @@ set -euo pipefail
 #   FLASH_ATTN=on  CACHE_TYPE_K=q8_0(gpu)/q4_0(cpu)  CACHE_TYPE_V=q8_0(gpu)/q4_0(cpu)
 #   REASONING=off  CUDA_VERSION=13
 #   MODEL_REPO=openbmb/MiniCPM5-2B-GGUF  MODEL_FILE=MiniCPM5-2B-Q4_K_M.gguf
-#   EMBED_MODEL_REPO=nomic-ai/nomic-embed-text-v1.5-GGUF  EMBED_MODEL_FILE=nomic-embed-text-v1.5.Q8_0.gguf
-#   EMBED_CTX_SIZE=32768(gpu)/16384(cpu)  EMBED_PARALLEL=4(gpu)/2(cpu)
+#   EMBED_MODEL_REPO=nomic-ai/nomic-embed-text-v2-moe-GGUF  EMBED_MODEL_FILE=nomic-embed-text-v2-moe.Q8_0.gguf
+#   EMBED_CTX_SIZE=2048(gpu)/1024(cpu)  EMBED_PARALLEL=4(gpu)/2(cpu)  EMBED_UBATCH=512
 #   LLAMA_DIR=./.tools/llama.cpp  MODEL_DIR=./models  BACKGROUND=0
 
 SCRIPT_PATH="${BASH_SOURCE[0]}"
@@ -41,7 +41,7 @@ for arg in "$@"; do
       ;;
     -h|--help)
       echo "Usage: $0 [cpu|cuda|vulkan] [--background]"
-      echo "Defaults: MODE=cpu, HOST=127.0.0.1, PORT=9992 (LLM, --reasoning off), EMBED_PORT=9993 (nomic-embed-text-v1.5)"
+      echo "Defaults: MODE=cpu, HOST=127.0.0.1, PORT=9992 (LLM, --reasoning off), EMBED_PORT=9993 (nomic-embed-text-v2-moe)"
       exit 0
       ;;
     *)
@@ -64,22 +64,23 @@ if [ "$MODE" = "cuda" ] || [ "$MODE" = "vulkan" ]; then
   CACHE_TYPE_K="${CACHE_TYPE_K:-q8_0}"
   CACHE_TYPE_V="${CACHE_TYPE_V:-q8_0}"
   EMBED_PARALLEL="${EMBED_PARALLEL:-4}"
-  EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-32768}"
+  EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-2048}"
 else
   PARALLEL="${PARALLEL:-1}"
   CTX_SIZE="${CTX_SIZE:-8192}"
   CACHE_TYPE_K="${CACHE_TYPE_K:-q4_0}"
   CACHE_TYPE_V="${CACHE_TYPE_V:-q4_0}"
   EMBED_PARALLEL="${EMBED_PARALLEL:-2}"
-  EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-16384}"
+  EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-1024}"
 fi
+EMBED_UBATCH="${EMBED_UBATCH:-512}"
 FLASH_ATTN="${FLASH_ATTN:-on}"
 CUDA_VERSION="${CUDA_VERSION:-13}"
 MODEL_DIR="${MODEL_DIR:-$PROJECT_ROOT/models}"
 MODEL_REPO="${MODEL_REPO:-openbmb/MiniCPM5-2B-GGUF}"
 MODEL_FILE="${MODEL_FILE:-MiniCPM5-2B-Q4_K_M.gguf}"
-EMBED_MODEL_REPO="${EMBED_MODEL_REPO:-nomic-ai/nomic-embed-text-v1.5-GGUF}"
-EMBED_MODEL_FILE="${EMBED_MODEL_FILE:-nomic-embed-text-v1.5.Q8_0.gguf}"
+EMBED_MODEL_REPO="${EMBED_MODEL_REPO:-nomic-ai/nomic-embed-text-v2-moe-GGUF}"
+EMBED_MODEL_FILE="${EMBED_MODEL_FILE:-nomic-embed-text-v2-moe.Q8_0.gguf}"
 LLAMA_DIR="${LLAMA_DIR:-$PROJECT_ROOT/.tools/llama.cpp}"
 LOG_FILE="${LOG_FILE:-$PROJECT_ROOT/.tools/llama-server.log}"
 PID_FILE="${PID_FILE:-$PROJECT_ROOT/.tools/llama-server.pid}"
@@ -422,11 +423,9 @@ EMBED_CMD=(
   --port "$EMBED_PORT"
   --embedding
   --pooling mean
-  --rope-scaling yarn
-  --rope-scale 4
   -c "$EMBED_CTX_SIZE"
-  -b 8192
-  -ub 8192
+  -b "$EMBED_UBATCH"
+  -ub "$EMBED_UBATCH"
   -ngl "$NGL"
   -np "$EMBED_PARALLEL"
   -fa "$FLASH_ATTN"

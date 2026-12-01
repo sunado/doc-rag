@@ -877,7 +877,7 @@ max_tokens = 2048
 [embedding]
 provider = "llama-server"
 base_url = "http://127.0.0.1:9993/v1"
-model = "nomic-embed-text-v1.5"
+model = "nomic-embed-text-v2-moe"
 fastembed_model = "nomic-ai/nomic-embed-text-v1.5-Q"
 cache_dir = "models/embeddings"
 dimension = 768
@@ -905,8 +905,8 @@ render_scanned_pdf_pages = true
 extract_pdf_embedded_images = false
 
 [indexing]
-chunk_size = 1000
-chunk_overlap = 150
+chunk_size = 600
+chunk_overlap = 100
 extract_kg_with_llm = false
 max_entities_per_chunk = 12
 kg_batch_chars = 3200

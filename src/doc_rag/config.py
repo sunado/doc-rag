@@ -72,7 +72,7 @@ class EmbeddingConfig(BaseModel):
     provider: Literal["fastembed", "llama-server", "sentence-transformers", "hash"] = "llama-server"
     base_url: str = "http://127.0.0.1:9993/v1"
     api_key: str = "not-needed"
-    model: str = "nomic-embed-text-v1.5"
+    model: str = "nomic-embed-text-v2-moe"
     fastembed_model: str = "nomic-ai/nomic-embed-text-v1.5-Q"
     sentence_transformers_model: str = "BAAI/bge-base-en-v1.5"
     cache_dir: str = "models/embeddings"
@@ -110,8 +110,8 @@ class ConverterConfig(BaseModel):
 
 
 class IndexingConfig(BaseModel):
-    chunk_size: int = 1000
-    chunk_overlap: int = 150
+    chunk_size: int = 600
+    chunk_overlap: int = 100
     extract_kg_with_llm: bool = False
     max_entities_per_chunk: int = 12
     # Batch adjacent chunks into one KG LLM call (keeps retrieval chunks small for exact citations)

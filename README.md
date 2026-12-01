@@ -45,7 +45,7 @@ Add `C:\path\to\doc_rag` (or `C:\path\to\doc_rag\scripts`) to your Windows User 
 
 ### 2. Start Local LLM & Embedding Servers (`llama-server`, Default Ports `9992` & `9993`)
 
-The launcher automatically downloads prebuilt `llama-server` (into `.tools/llama.cpp/`), **MiniCPM5-2B-Q4_K_M** GGUF, and **nomic-embed-text-v1.5.Q8_0** GGUF (into `models/`), then starts both the chat LLM (`http://127.0.0.1:9992`, `--reasoning off`) and the dedicated embedding server (`http://127.0.0.1:9993`, `--embedding --pooling mean`) if not already running:
+The launcher automatically downloads prebuilt `llama-server` (into `.tools/llama.cpp/`), **MiniCPM5-2B-Q4_K_M** GGUF, and **nomic-embed-text-v2-moe.Q8_0** GGUF (multilingual, into `models/`), then starts both the chat LLM (`http://127.0.0.1:9992`, `--reasoning off`) and the dedicated embedding server (`http://127.0.0.1:9993`, `--embedding --pooling mean`) if not already running:
 
 **Linux:**
 ```bash

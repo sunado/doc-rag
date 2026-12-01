@@ -217,7 +217,9 @@ def test_default_port_9992_and_sibling_temp_and_data_layout(tmp_path: Path, monk
     assert cfg.llm.enable_thinking is False
     assert cfg.embedding.provider == "llama-server"
     assert cfg.embedding.base_url == "http://127.0.0.1:9993/v1"
-    assert cfg.embedding.model == "nomic-embed-text-v1.5"
+    assert cfg.embedding.model == "nomic-embed-text-v2-moe"
+    assert cfg.indexing.chunk_size == 600
+    assert cfg.indexing.chunk_overlap == 100
     assert cfg.indexing.extract_kg_with_llm is False
     assert cfg.search.vector_weight == 0.67
     assert cfg.search.fts_weight == 0.33
@@ -281,4 +283,61 @@ def test_default_port_9992_and_sibling_temp_and_data_layout(tmp_path: Path, monk
     payload2 = json.loads(res_search2.stdout)
     assert payload2["sources"]
     assert payload2["sources"][0]["file_name"] == "notes.md"
+
+
+def test_llama_server_nomic_v2_prefixes_and_overflow_truncation() -> None:
+    import httpx
+
+    from doc_rag.config import EmbeddingConfig
+    from doc_rag.llm.client import EmbeddingClient
+
+    seen_inputs: list[list[str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        inputs = list(body["input"])
+        seen_inputs.append(inputs)
+        # Simulate nomic-embed-text-v2-moe 512-token slot rejection for oversized inputs
+        if any(len(item) > 400 for item in inputs):
+            return httpx.Response(
+                400,
+                json={"error": {"message": "input is too large to process. increase the physical batch size"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": idx, "embedding": [1.0, 0.0, 0.0, 0.0]}
+                    for idx in range(len(inputs))
+                ]
+            },
+        )
+
+    cfg = EmbeddingConfig(
+        provider="llama-server",
+        model="nomic-embed-text-v2-moe",
+        dimension=4,
+        fallback_to_fastembed=False,
+        fallback_to_hash=False,
+    )
+    with EmbeddingClient(cfg) as client:
+        client._http = httpx.Client(transport=httpx.MockTransport(_handler))
+
+        q_vec = client.embed_query("日本語とEnglishの検索")
+        assert len(q_vec) == 4
+        assert seen_inputs[-1] == ["search_query: 日本語とEnglishの検索"]
+
+        # One normal passage + one oversized passage that triggers per-item truncation retry
+        long_jp = "日本語テスト" * 120
+        vecs = client.embed_passages(["short chunk", long_jp])
+        assert len(vecs) == 2
+        assert client.active_provider == "llama-server"
+        assert client.active_model == "nomic-embed-text-v2-moe"
+        # First attempt sent both with search_document: prefix
+        assert seen_inputs[1][0] == "search_document: short chunk"
+        assert seen_inputs[1][1].startswith("search_document: ")
+        # Final retry truncated the long item to <= 400 chars and succeeded
+        assert len(seen_inputs[-1]) == 1
+        assert len(seen_inputs[-1][0]) <= 400
+
 

@@ -111,7 +111,7 @@ When operating on `<parent>/<target_folder>` (unless overridden via `--data-dir`
    - `assess_ocr_quality()` checks confidence (`min_confidence=0.82`) and triggers automatic quality retries (`rapidocr_server` / enhanced preprocessing / `paddleocr`).
    - `validate_llm_ocr_markdown()` checks for unclosed code fences, token recall `< 0.72`, severe truncation, or duplication loops; falls back to cleaned raw OCR (or optional `retry_llm_model`) if primary LLM corrupts output.
 5. **Structure-Aware Chunking (`kg/chunker.py`)**:
-   - Splits converted Markdown by `chunk_size=1000`, `chunk_overlap=150`, never mixing different `doc_rag:loc` pages/sheets in one chunk.
+   - Splits converted Markdown by `chunk_size=600`, `chunk_overlap=100`, never mixing different `doc_rag:loc` pages/sheets in one chunk.
    - Records `SourcePosition(file_path, file_name, page_or_sheet, section_title, start_line, end_line, char_start, char_end)` for exact citations.
 6. **KG Extraction (`kg/extractor.py`)**:
    - Defaults to fast local heuristic KG extraction (`extract_kg_with_llm=False`, override with `--llm-kg`).
@@ -122,7 +122,7 @@ When operating on `<parent>/<target_folder>` (unless overridden via `--data-dir`
      4. **Concurrency**: `ThreadPoolExecutor` (`kg_concurrency=0` → auto: `4` on CUDA `llama-server`, `1` on CPU or `llama-cpp-python`).
    - Falls back to `extract_kg_heuristic()` if `extract_kg_with_llm=False` or if the LLM is offline/fails.
 7. **Embeddings (`llm/client.py:EmbeddingClient`)**:
-   - Default provider: `llama-server` (`http://127.0.0.1:9993/v1`, `nomic-embed-text-v1.5.Q8_0.gguf`, 768d, `--pooling mean --rope-scaling yarn --rope-scale 4`), launched automatically alongside the chat LLM by `scripts/start_llama_server.{sh,ps1}`.
+   - Default provider: `llama-server` (`http://127.0.0.1:9993/v1`, `nomic-embed-text-v2-moe.Q8_0.gguf`, multilingual ~100 languages, 768d, 512-token context, `--pooling mean`), launched automatically alongside the chat LLM by `scripts/start_llama_server.{sh,ps1}`. Automatically applies `search_query: ` / `search_document: ` task prefixes and retries oversized inputs with truncation.
    - Falls back automatically to local `fastembed` (`nomic-ai/nomic-embed-text-v1.5-Q`, 768d, cached in `models/embeddings`) and deterministic `hash` if the embedding server is offline. Also supports `sentence-transformers`.
    - On a brand-new DB, `DocumentIndexer` adopts the embedding model's native dimension; on an existing DB, `KnowledgeGraphStore` locks `embedding_dim` to the value stored in `meta` to prevent vector dimension mismatches.
 
@@ -203,9 +203,9 @@ Config loads in order: `AppConfig` defaults → TOML (`--config` or `./doc_rag.t
 
 ### Important Hardware & Script Details
 - **MiniCPM5 on `llama.cpp`**: Always pass `--min-p 0.0` and `--reasoning off` (configured by default in `LLMConfig` with `enable_thinking=False` and in `start_llama_server.{sh,ps1}`) to prevent repetition loops and thinking-token budget exhaustion.
-- **`start_llama_server.{sh,ps1}` defaults**: Starts two servers — Chat LLM on port `9992` (`MiniCPM5-2B-Q4_K_M`, `--reasoning off`, `--jinja`, `--cache-prompt`, `-fa on`) and dedicated Embedding server on port `9993` (`nomic-embed-text-v1.5.Q8_0`, `--embedding --pooling mean --rope-scaling yarn --rope-scale 4 -b 8192 -ub 8192`).
-  - `cpu`: LLM `-ngl 0 -np 1 -c 8192 -ctk q4_0 -ctv q4_0`; Embed `-ngl 0 -np 2 -c 16384`
-  - `cuda` / `vulkan`: LLM `-ngl 99 -np 4 -c 16384 -ctk q8_0 -ctv q8_0`; Embed `-ngl 99 -np 4 -c 32768` (`CUDA_VERSION=13` default)
+- **`start_llama_server.{sh,ps1}` defaults**: Starts two servers — Chat LLM on port `9992` (`MiniCPM5-2B-Q4_K_M`, `--reasoning off`, `--jinja`, `--cache-prompt`, `-fa on`) and dedicated Embedding server on port `9993` (`nomic-embed-text-v2-moe.Q8_0`, `--embedding --pooling mean -ub 512`).
+  - `cpu`: LLM `-ngl 0 -np 1 -c 8192 -ctk q4_0 -ctv q4_0`; Embed `-ngl 0 -np 2 -c 1024 -b 512 -ub 512`
+  - `cuda` / `vulkan`: LLM `-ngl 99 -np 4 -c 16384 -ctk q8_0 -ctv q8_0`; Embed `-ngl 99 -np 4 -c 2048 -b 512 -ub 512` (`CUDA_VERSION=13` default)
 - **Corporate Proxies / Root CA**: `setup_rag.sh`, `doc_rag.sh`, and `start_llama_server.sh` automatically detect system CA bundles (`/etc/ssl/certs/ca-certificates.crt`, etc.) and export `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `UV_NATIVE_TLS=true`.
 - **PaddlePaddle CPU Crash Workaround**: `doc_rag.sh`, `doc_rag.bat`, and `setup_rag.sh` default `PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT=0` and `FLAGS_use_mkldnn=0` to avoid PaddlePaddle 3.3.x PIR/oneDNN crashes on Linux/Debian 13.
 

@@ -369,6 +369,52 @@ def hash_embed(text: str, dimension: int) -> list[float]:
     return _normalize_vector(vec, dimension)
 
 
+_NOMIC_PREFIXES = ("search_query:", "search_document:", "clustering:", "classification:")
+_E5_PREFIXES = ("query:", "passage:")
+_LLAMA_EMBED_BATCH_SIZE = 32
+
+
+def _prepare_embedding_inputs(model_name: str, texts: list[str], *, is_query: bool = False) -> list[str]:
+    """Apply required asymmetric task prefixes for retrieval embedding models."""
+    model_low = (model_name or "").lower()
+    if "nomic" in model_low:
+        prefix = "search_query: " if is_query else "search_document: "
+        return [
+            t if t.lstrip().lower().startswith(_NOMIC_PREFIXES) else f"{prefix}{t}"
+            for t in texts
+        ]
+    if "e5" in model_low:
+        prefix = "query: " if is_query else "passage: "
+        return [
+            t if t.lstrip().lower().startswith(_E5_PREFIXES) else f"{prefix}{t}"
+            for t in texts
+        ]
+    if is_query and "bge" in model_low and "m3" not in model_low:
+        return [f"Represent this sentence for searching relevant passages: {t}" for t in texts]
+    return texts
+
+
+def _is_context_overflow_error(exc: httpx.HTTPStatusError) -> bool:
+    """Return True when llama-server rejects an embedding input for exceeding context/batch limits."""
+    status = exc.response.status_code
+    if status not in (400, 413, 500):
+        return False
+    body = (exc.response.text or "").lower()
+    return any(
+        marker in body
+        for marker in (
+            "too large",
+            "exceeds",
+            "context size",
+            "batch size",
+            "n_ctx",
+            "n_ubatch",
+            "physical batch",
+            "max token",
+        )
+    )
+
+
 def _resolve_fastembed_dimension(model_name: str) -> int | None:
     """Look up the native vector dimension of a supported FastEmbed model, if available."""
     try:
@@ -457,22 +503,83 @@ class EmbeddingClient:
                 kwargs["cache_folder"] = str(cache_path)
             self._st_model = SentenceTransformer(self.config.sentence_transformers_model, **kwargs)
 
-        model_low = self.config.sentence_transformers_model.lower()
-        prepared = texts
-        if is_query and "bge" in model_low:
-            prepared = [f"Represent this sentence for searching relevant passages: {t}" for t in texts]
-        elif "e5" in model_low:
-            prefix = "query: " if is_query else "passage: "
-            prepared = [f"{prefix}{t}" for t in texts]
-        elif "nomic" in model_low:
-            prefix = "search_query: " if is_query else "search_document: "
-            prepared = [f"{prefix}{t}" for t in texts]
+        prepared = _prepare_embedding_inputs(
+            self.config.sentence_transformers_model,
+            texts,
+            is_query=is_query,
+        )
 
         arr = self._st_model.encode(prepared, normalize_embeddings=True, show_progress_bar=False)
         vectors = [list(map(float, row)) for row in arr]
         self.active_provider = "sentence-transformers"
         self.active_model = self.config.sentence_transformers_model
         return [_normalize_vector(v, self.config.dimension) for v in vectors]
+
+    def _post_llama_embeddings(self, url: str, headers: dict[str, str], batch: list[str]) -> list[list[float]]:
+        resp = self._http.post(
+            url,
+            json={"model": self.config.model, "input": batch},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data") or []
+        data.sort(key=lambda item: item.get("index", 0))
+        vectors = [list(map(float, item["embedding"])) for item in data]
+        if len(vectors) != len(batch):
+            raise RuntimeError("Embedding count mismatch from llama-server")
+        return vectors
+
+    def _embed_single_llama_with_truncation(
+        self,
+        url: str,
+        headers: dict[str, str],
+        text: str,
+    ) -> list[float]:
+        candidate = text
+        for _ in range(8):
+            try:
+                return self._post_llama_embeddings(url, headers, [candidate])[0]
+            except httpx.HTTPStatusError as exc:
+                if not _is_context_overflow_error(exc) or len(candidate) <= 128:
+                    raise
+                next_len = max(128, int(len(candidate) * 0.72))
+                if next_len >= len(candidate):
+                    raise
+                logger.debug(
+                    "Truncating oversized embedding input from %d to %d chars for %s.",
+                    len(candidate),
+                    next_len,
+                    self.config.model,
+                )
+                candidate = candidate[:next_len]
+        return self._post_llama_embeddings(url, headers, [candidate])[0]
+
+    def _embed_with_llama_server(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+        url = f"{self.config.base_url.rstrip('/')}/embeddings"
+        headers = {"Content-Type": "application/json"}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+
+        prepared = _prepare_embedding_inputs(self.config.model, texts, is_query=is_query)
+        all_vectors: list[list[float]] = []
+
+        for start in range(0, len(prepared), _LLAMA_EMBED_BATCH_SIZE):
+            batch = prepared[start : start + _LLAMA_EMBED_BATCH_SIZE]
+            try:
+                batch_vecs = self._post_llama_embeddings(url, headers, batch)
+            except httpx.HTTPStatusError as exc:
+                if not _is_context_overflow_error(exc):
+                    raise
+                # Isolate and truncate only the oversized item(s) so the batch still uses llama-server
+                batch_vecs = [
+                    self._embed_single_llama_with_truncation(url, headers, item)
+                    for item in batch
+                ]
+            all_vectors.extend(batch_vecs)
+
+        self.active_provider = "llama-server"
+        self.active_model = self.config.model
+        return [_normalize_vector(v, self.config.dimension) for v in all_vectors]
 
     def _fallback_embed(self, texts: list[str], reason: Exception, *, is_query: bool = False) -> list[list[float]]:
         if self.config.provider != "fastembed" and self.config.fallback_to_fastembed:
@@ -528,24 +635,7 @@ class EmbeddingClient:
 
         # llama-server `/v1/embeddings`
         try:
-            url = f"{self.config.base_url.rstrip('/')}/embeddings"
-            headers = {"Content-Type": "application/json"}
-            if self.config.api_key:
-                headers["Authorization"] = f"Bearer {self.config.api_key}"
-            resp = self._http.post(
-                url,
-                json={"model": self.config.model, "input": texts},
-                headers=headers,
-            )
-            resp.raise_for_status()
-            data = resp.json().get("data") or []
-            data.sort(key=lambda item: item.get("index", 0))
-            vectors = [list(map(float, item["embedding"])) for item in data]
-            if len(vectors) != len(texts):
-                raise RuntimeError("Embedding count mismatch from llama-server")
-            self.active_provider = "llama-server"
-            self.active_model = self.config.model
-            return [_normalize_vector(v, self.config.dimension) for v in vectors]
+            return self._embed_with_llama_server(texts, is_query=is_query)
         except Exception as exc:
             return self._fallback_embed(texts, exc, is_query=is_query)
 

@@ -3,20 +3,23 @@ set -euo pipefail
 
 # Local-first setup script for doc-rag:
 #   1. Ensures `uv` is available (installs locally into ./.tools/uv if missing)
-#   2. Creates local ./.venv and installs doc-rag + dependencies
+#   2. Creates local ./.venv and installs doc-rag + dependencies (including fastembed)
 #   3. Installs OCR engine (default: RapidOCR on ONNX Runtime — fast on CPU & tiny setup;
 #      set OCR_ENGINE=paddleocr to install full PaddleOCR / PP-StructureV3 instead)
-#   4. Sets executable permissions on helper scripts and creates default doc_rag.toml (port 9992)
+#   4. Pre-downloads local FastEmbed ONNX embedding model into ./models/embeddings
+#   5. Sets executable permissions on helper scripts and creates default doc_rag.toml (port 9992)
 #
 # Usage:
 #   ./scripts/setup_rag.sh [cpu|cuda]
 #
 # Optional env vars:
-#   OCR_ENGINE=rapidocr    OCR engine: rapidocr (default, fast CPU ONNX) or paddleocr
-#   SKIP_OCR=1             Skip installing OCR packages
-#   SKIP_OCR_DOWNLOAD=1    Skip warming up / pre-downloading OCR model weights
-#   OCR_LANG=en            Default OCR language (default: en)
-#   PADDLE_CUDA_INDEX_URL  Custom PaddlePaddle GPU wheel index URL when OCR_ENGINE=paddleocr in CUDA mode
+#   OCR_ENGINE=rapidocr        OCR engine: rapidocr (default, fast CPU ONNX) or paddleocr
+#   SKIP_OCR=1                 Skip installing OCR packages
+#   SKIP_OCR_DOWNLOAD=1        Skip warming up / pre-downloading OCR model weights
+#   OCR_LANG=en                Default OCR language (default: en)
+#   EMBEDDING_MODEL=...        Local FastEmbed ONNX model (default: nomic-ai/nomic-embed-text-v1.5-Q)
+#   SKIP_EMBED_DOWNLOAD=1      Skip pre-downloading local embedding model weights
+#   PADDLE_CUDA_INDEX_URL      Custom PaddlePaddle GPU wheel index URL when OCR_ENGINE=paddleocr in CUDA mode
 
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
@@ -31,6 +34,8 @@ OCR_ENGINE="${OCR_ENGINE:-rapidocr}"
 SKIP_OCR="${SKIP_OCR:-0}"
 SKIP_OCR_DOWNLOAD="${SKIP_OCR_DOWNLOAD:-0}"
 OCR_LANG="${OCR_LANG:-en}"
+EMBEDDING_MODEL="${EMBEDDING_MODEL:-nomic-ai/nomic-embed-text-v1.5-Q}"
+SKIP_EMBED_DOWNLOAD="${SKIP_EMBED_DOWNLOAD:-0}"
 TOOLS_DIR="$PROJECT_ROOT/.tools"
 LOCAL_UV_DIR="$TOOLS_DIR/uv"
 VENV_DIR="$PROJECT_ROOT/.venv"
@@ -195,6 +200,33 @@ with tempfile.TemporaryDirectory() as tmp:
 PYEOF
     fi
   fi
+fi
+
+# 4. Pre-download local FastEmbed ONNX embedding model into ./models/embeddings
+if [ "$SKIP_EMBED_DOWNLOAD" != "1" ]; then
+  EMBED_CACHE_DIR="$PROJECT_ROOT/models/embeddings"
+  mkdir -p "$EMBED_CACHE_DIR"
+  echo "[setup_rag] Pre-downloading local embedding model ($EMBEDDING_MODEL) into $EMBED_CACHE_DIR ..."
+  "$VENV_DIR/bin/python" - "$EMBEDDING_MODEL" "$EMBED_CACHE_DIR" <<'PYEOF'
+import sys
+from doc_rag.config import EmbeddingConfig
+from doc_rag.llm.client import EmbeddingClient
+
+model_name = sys.argv[1]
+cache_dir = sys.argv[2]
+
+cfg = EmbeddingConfig(
+    provider="fastembed",
+    fastembed_model=model_name,
+    cache_dir=cache_dir,
+    fallback_to_fastembed=False,
+    fallback_to_hash=False,
+)
+with EmbeddingClient(cfg) as client:
+    cfg.dimension = client.resolve_dimension()
+    vec = client.embed_query("doc-rag local embedding warmup")
+    print(f"[setup_rag] Embedding model ready: {client.active_model} (provider={client.active_provider}, dim={len(vec)}).")
+PYEOF
 fi
 
 # 5. Make scripts executable and initialize local default doc_rag.toml (port 9992) if absent

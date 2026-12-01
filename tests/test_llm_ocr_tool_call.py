@@ -159,3 +159,48 @@ def test_llm_ocr_truncation_falls_back_to_clean_raw_ocr(tmp_path: Path) -> None:
     )
     assert ok is False
     assert "unclosed_code_fence" in issues
+
+
+def test_offline_llm_server_skips_llm_and_runs_ocr_directly(tmp_path: Path) -> None:
+    class OfflineLLM:
+        def __init__(self) -> None:
+            self.health_checks = 0
+            self.chat_calls = 0
+
+        def health_check(self) -> tuple[bool, str]:
+            self.health_checks += 1
+            return (False, "Connection refused at http://127.0.0.1:9992/v1")
+
+        def chat(self, *args: Any, **kwargs: Any) -> ChatResponse:
+            self.chat_calls += 1
+            raise AssertionError("chat() must not be called when LLM server is offline")
+
+    img1 = tmp_path / "img1.png"
+    img2 = tmp_path / "img2.png"
+    img1.write_bytes(b"fake-png-1")
+    img2.write_bytes(b"fake-png-2")
+
+    offline_llm = OfflineLLM()
+    fake_ocr = FakeOCRService()
+    agent = ImageOCRAgent(
+        llm_client=offline_llm,  # type: ignore[arg-type]
+        ocr_service=fake_ocr,
+        ocr_config=OCRConfig(enabled=True, use_llm_tool_calling=True, auto_fallback_unparsed=False),
+    )
+
+    for idx, p in enumerate((img1, img2), start=1):
+        extracted = ExtractedImage(
+            image_id=f"img_{idx}",
+            image_path=p,
+            source_file=tmp_path / "doc.pdf",
+            location_label=f"Page {idx}",
+        )
+        md, used_tool, used_fb = agent.parse_image_via_llm_tool(extracted)
+        assert used_tool is False
+        assert used_fb is True
+        assert "| Latency | 12ms |" in md
+
+    # Health check cached after first call; LLM chat never invoked; OCR ran directly for both images
+    assert offline_llm.health_checks == 1
+    assert offline_llm.chat_calls == 0
+    assert len(fake_ocr.called_paths) == 2

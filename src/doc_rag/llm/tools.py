@@ -113,17 +113,54 @@ _OCR_SYSTEM_PROMPT = (
 
 
 class ImageOCRAgent:
-    """Orchestrates MiniCPM5 (via llama.cpp) calling PaddleOCR through OpenAI-style tool calls."""
+    """Orchestrates MiniCPM5 (via llama.cpp) calling PaddleOCR through OpenAI-style tool calls.
+
+    Automatically checks whether the LLM server is online; if offline, runs local OCR directly
+    without depending on the LLM server.
+    """
 
     def __init__(
         self,
-        llm_client: LLMClient,
+        llm_client: LLMClient | None,
         ocr_service: OCRBackend,
         ocr_config: OCRConfig,
     ) -> None:
         self.llm_client = llm_client
         self.ocr_service = ocr_service
         self.ocr_config = ocr_config
+        self._llm_available: bool | None = None
+
+    def _is_llm_online(self) -> bool:
+        """Check (and cache) whether the configured LLM server is reachable."""
+        if self._llm_available is not None:
+            return self._llm_available
+        if self.llm_client is None:
+            self._llm_available = False
+            return False
+
+        # Allow lightweight test stubs that only implement `.chat(...)`
+        health_fn = getattr(self.llm_client, "health_check", None)
+        if not callable(health_fn):
+            self._llm_available = True
+            return True
+
+        llm_cfg = getattr(self.llm_client, "config", None)
+        if getattr(llm_cfg, "auto_start_server", False):
+            self._llm_available = True
+            return True
+
+        try:
+            ok, msg = health_fn()
+        except Exception as exc:
+            ok, msg = False, str(exc)
+
+        self._llm_available = bool(ok)
+        if not self._llm_available:
+            logger.info(
+                "LLM server offline (%s); running local OCR directly without LLM tool calling.",
+                msg,
+            )
+        return self._llm_available
 
     def parse_image_via_llm_tool(
         self,
@@ -131,7 +168,7 @@ class ImageOCRAgent:
         surrounding_context: str = "",
         max_rounds: int = 3,
     ) -> tuple[str, bool, bool]:
-        """Ask the LLM to invoke `ocr_parse_image` on `image`.
+        """Ask the LLM to invoke `ocr_parse_image` on `image`, or run OCR directly if LLM is offline.
 
         Returns:
             (markdown_content, used_tool_call, used_fallback)
@@ -140,9 +177,9 @@ class ImageOCRAgent:
         if not self.ocr_config.enabled:
             return ("", False, False)
 
-        if not self.ocr_config.use_llm_tool_calling:
+        if not self.ocr_config.use_llm_tool_calling or not self._is_llm_online():
             res = self.ocr_service.parse_image_to_markdown(allowed_path, prefer_markdown_table=True)
-            return (str(res.get("markdown", "")).strip(), False, True)
+            return (postprocess_ocr_markdown(str(res.get("markdown", ""))), False, True)
 
         user_prompt = (
             f"Document: {image.source_file.name}\n"
@@ -279,6 +316,10 @@ class ImageOCRAgent:
                 break
         except Exception as exc:
             logger.warning("LLM OCR tool-calling failed for %s: %s", image.image_path.name, exc)
+            # If the LLM server became unreachable, avoid retrying it on remaining images in this session
+            err_low = str(exc).lower()
+            if any(k in err_low for k in ("connection refused", "connecterror", "timed out", "unreachable", "failed to establish")):
+                self._llm_available = False
 
         if tool_executed and last_ocr_markdown:
             return (postprocess_ocr_markdown(last_ocr_markdown), True, True)

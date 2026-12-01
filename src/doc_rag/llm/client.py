@@ -403,6 +403,12 @@ class EmbeddingClient:
     def close(self) -> None:
         self._http.close()
 
+    def __enter__(self) -> "EmbeddingClient":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
     def _embed_with_fastembed(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
         if self._fastembed_model is None:
             from fastembed import TextEmbedding  # type: ignore[import-not-found]

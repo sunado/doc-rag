@@ -740,7 +740,10 @@ def _estimate_ocr_per_image_seconds(profile: RuntimeProfile, config: AppConfig) 
     if not config.ocr.enabled:
         return 0.0
     total = profile.ocr_sec_per_image
-    if config.ocr.use_llm_tool_calling:
+    llm_ocr_active = config.ocr.use_llm_tool_calling and (
+        profile.llm_online or not profile.probe_attempted
+    )
+    if llm_ocr_active:
         llm_ocr_sec = (
             (_OCR_TOOL_PROMPT_TOKENS / max(1.0, profile.prompt_tokens_per_sec))
             + (_OCR_TOOL_COMPLETION_TOKENS / max(1.0, profile.gen_tokens_per_sec))

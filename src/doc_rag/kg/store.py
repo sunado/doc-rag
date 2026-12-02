@@ -268,16 +268,8 @@ class KnowledgeGraphStore:
         counts["sqlite_vec_version"] = self.vec_version()
         return counts
 
-    def _delete_document_in_tx(self, doc_id: int) -> None:
-        chunk_rows = self.conn.execute("SELECT id FROM chunks WHERE doc_id = ?", (doc_id,)).fetchall()
-        chunk_ids = [int(r["id"]) for r in chunk_rows]
-        for cid in chunk_ids:
-            self.conn.execute("DELETE FROM vec_chunks WHERE rowid = ?", (cid,))
-            self.conn.execute("DELETE FROM fts_chunks WHERE rowid = ?", (cid,))
-
-        self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
-
-        # Prune entities that are no longer referenced by any chunk or relation
+    def _prune_orphan_entities_in_tx(self) -> int:
+        """Delete entities (and their vec/FTS rows) no longer referenced by any chunk or relation."""
         orphan_rows = self.conn.execute(
             """
             SELECT e.id
@@ -293,6 +285,17 @@ class KnowledgeGraphStore:
             self.conn.execute("DELETE FROM vec_entities WHERE rowid = ?", (eid,))
             self.conn.execute("DELETE FROM fts_entities WHERE rowid = ?", (eid,))
             self.conn.execute("DELETE FROM entities WHERE id = ?", (eid,))
+        return len(orphan_rows)
+
+    def _delete_document_in_tx(self, doc_id: int) -> None:
+        chunk_rows = self.conn.execute("SELECT id FROM chunks WHERE doc_id = ?", (doc_id,)).fetchall()
+        chunk_ids = [int(r["id"]) for r in chunk_rows]
+        for cid in chunk_ids:
+            self.conn.execute("DELETE FROM vec_chunks WHERE rowid = ?", (cid,))
+            self.conn.execute("DELETE FROM fts_chunks WHERE rowid = ?", (cid,))
+
+        self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+        self._prune_orphan_entities_in_tx()
 
     def delete_document_by_path(self, file_path: str) -> bool:
         row = self.conn.execute("SELECT id FROM documents WHERE file_path = ?", (file_path,)).fetchone()
@@ -460,6 +463,190 @@ class KnowledgeGraphStore:
                         )
 
         return doc_id
+
+    def get_document_chunks(self, doc_id: int) -> list[dict[str, Any]]:
+        """Return all stored chunks for a document ordered by `chunk_index`."""
+        rows = self.conn.execute(
+            """
+            SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.content,
+                   c.section_title, c.page_or_sheet, c.start_line, c.end_line,
+                   c.char_start, c.char_end, c.position_label,
+                   d.file_path, d.file_name
+            FROM chunks c
+            JOIN documents d ON d.id = c.doc_id
+            WHERE c.doc_id = ?
+            ORDER BY c.chunk_index
+            """,
+            (doc_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_existing_entity_norms(self, norms: list[str]) -> set[str]:
+        """Return normalized entity names that already exist and have vectors in `vec_entities`."""
+        if not norms:
+            return set()
+        existing: set[str] = set()
+        # Query in safe SQLite parameter batches
+        for start in range(0, len(norms), 400):
+            batch = norms[start : start + 400]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self.conn.execute(
+                f"""
+                SELECT e.normalized_name
+                FROM entities e
+                JOIN vec_entities ve ON ve.rowid = e.id
+                WHERE e.normalized_name IN ({placeholders})
+                """,
+                batch,
+            ).fetchall()
+            for r in rows:
+                existing.add(str(r["normalized_name"]))
+        return existing
+
+    def get_relation_type_counts(self) -> dict[str, int]:
+        """Return `{relation_type: count}` across the Knowledge Graph."""
+        rows = self.conn.execute(
+            "SELECT relation_type, COUNT(*) AS cnt FROM relations GROUP BY relation_type ORDER BY cnt DESC"
+        ).fetchall()
+        return {str(r["relation_type"]): int(r["cnt"]) for r in rows}
+
+    def replace_document_kg(
+        self,
+        *,
+        doc_id: int,
+        chunk_entities: dict[int, list[EntityItem]],
+        chunk_relations: dict[int, list[RelationItem]],
+        entity_embeddings: dict[str, list[float]],
+    ) -> tuple[int, int]:
+        """Atomically replace only the KG subgraph (entities/links/relations) for `doc_id`.
+
+        Leaves `documents`, `chunks`, `vec_chunks`, and `fts_chunks` untouched, then prunes
+        orphaned entities that are no longer referenced anywhere in the database.
+        """
+        with self.conn:
+            # Remove old KG links & relations belonging to this document
+            self.conn.execute(
+                """
+                DELETE FROM chunk_entities
+                WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?)
+                """,
+                (doc_id,),
+            )
+            self.conn.execute("DELETE FROM relations WHERE doc_id = ?", (doc_id,))
+
+            entity_id_cache: dict[str, int] = {}
+
+            def _ensure_entity(ent: EntityItem) -> int:
+                norm = ent.normalized_name
+                if norm in entity_id_cache:
+                    return entity_id_cache[norm]
+
+                row = self.conn.execute(
+                    "SELECT id, name, entity_type, description FROM entities WHERE normalized_name = ?",
+                    (norm,),
+                ).fetchone()
+                if row is not None:
+                    eid = int(row["id"])
+                    new_type = str(row["entity_type"])
+                    new_desc = str(row["description"])
+                    updated = False
+                    if ent.entity_type and ent.entity_type != "CONCEPT" and new_type in ("CONCEPT", "SECTION", ""):
+                        new_type = ent.entity_type
+                        updated = True
+                    if ent.description and not new_desc:
+                        new_desc = ent.description
+                        updated = True
+                    if updated:
+                        self.conn.execute(
+                            "UPDATE entities SET entity_type = ?, description = ? WHERE id = ?",
+                            (new_type, new_desc, eid),
+                        )
+                        self.conn.execute("DELETE FROM fts_entities WHERE rowid = ?", (eid,))
+                        self.conn.execute(
+                            "INSERT INTO fts_entities(rowid, name, normalized_name, description) VALUES (?, ?, ?, ?)",
+                            (eid, str(row["name"]), norm, new_desc),
+                        )
+                    vec = entity_embeddings.get(norm)
+                    if vec is not None:
+                        has_vec = self.conn.execute(
+                            "SELECT 1 FROM vec_entities WHERE rowid = ?", (eid,)
+                        ).fetchone()
+                        if has_vec is None:
+                            self.conn.execute(
+                                "INSERT INTO vec_entities(rowid, embedding) VALUES (?, ?)",
+                                (eid, serialize_f32(vec)),
+                            )
+                    entity_id_cache[norm] = eid
+                    return eid
+
+                ecur = self.conn.execute(
+                    """
+                    INSERT INTO entities(name, normalized_name, entity_type, description)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (ent.name, norm, ent.entity_type, ent.description),
+                )
+                eid = int(ecur.lastrowid)
+                self.conn.execute(
+                    "INSERT INTO fts_entities(rowid, name, normalized_name, description) VALUES (?, ?, ?, ?)",
+                    (eid, ent.name, norm, ent.description),
+                )
+                vec = entity_embeddings.get(norm)
+                if vec is not None:
+                    self.conn.execute(
+                        "INSERT INTO vec_entities(rowid, embedding) VALUES (?, ?)",
+                        (eid, serialize_f32(vec)),
+                    )
+                entity_id_cache[norm] = eid
+                return eid
+
+            linked_ents: set[int] = set()
+            written_rels = 0
+            all_chunk_ids = sorted(set(chunk_entities.keys()) | set(chunk_relations.keys()))
+            for chunk_id in all_chunk_ids:
+                for ent in chunk_entities.get(chunk_id, []):
+                    eid = _ensure_entity(ent)
+                    linked_ents.add(eid)
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO chunk_entities(chunk_id, entity_id) VALUES (?, ?)",
+                        (chunk_id, eid),
+                    )
+                for rel in chunk_relations.get(chunk_id, []):
+                    src_norm = " ".join(rel.source.strip().lower().split())
+                    tgt_norm = " ".join(rel.target.strip().lower().split())
+                    if not src_norm or not tgt_norm or src_norm == tgt_norm:
+                        continue
+                    src_id = entity_id_cache.get(src_norm)
+                    tgt_id = entity_id_cache.get(tgt_norm)
+                    if src_id is None:
+                        src_id = _ensure_entity(EntityItem(name=rel.source))
+                    if tgt_id is None:
+                        tgt_id = _ensure_entity(EntityItem(name=rel.target))
+                    if src_id != tgt_id:
+                        linked_ents.add(src_id)
+                        linked_ents.add(tgt_id)
+                        self.conn.execute(
+                            "INSERT OR IGNORE INTO chunk_entities(chunk_id, entity_id) VALUES (?, ?)",
+                            (chunk_id, src_id),
+                        )
+                        self.conn.execute(
+                            "INSERT OR IGNORE INTO chunk_entities(chunk_id, entity_id) VALUES (?, ?)",
+                            (chunk_id, tgt_id),
+                        )
+                        self.conn.execute(
+                            """
+                            INSERT INTO relations(
+                                source_entity_id, target_entity_id, relation_type,
+                                description, weight, doc_id, chunk_id
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (src_id, tgt_id, rel.relation_type, rel.description, rel.weight, doc_id, chunk_id),
+                        )
+                        written_rels += 1
+
+            self._prune_orphan_entities_in_tx()
+        return (len(linked_ents), written_rels)
 
     def search_vector_chunks(self, query_vec: list[float], top_k: int = 20) -> list[tuple[int, float]]:
         """KNN search over `vec_chunks` using sqlite-vec."""

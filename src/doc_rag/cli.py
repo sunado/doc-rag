@@ -24,7 +24,7 @@ from doc_rag.estimator import (
     format_duration,
 )
 from doc_rag.indexer import DocumentIndexer
-from doc_rag.kg import KnowledgeGraphStore
+from doc_rag.kg import KnowledgeGraphLinker, KnowledgeGraphStore
 from doc_rag.llm import EmbeddingClient, ImageOCRAgent, LLMClient
 from doc_rag.mcp_server import run_mcp_server
 from doc_rag.ocr import PaddleOCRService
@@ -440,6 +440,123 @@ def cmd_update(
     _print_summary("Knowledge Graph Update Complete", summary)
     console.print(f"[dim]Temp markdown:[/dim] {cfg.paths.temp_dir}")
     console.print(f"[dim]Data output:  [/dim] {cfg.paths.data_dir}")
+
+
+def _print_link_summary(summary: object) -> None:
+    from doc_rag.models import LinkSummary
+
+    assert isinstance(summary, LinkSummary)
+    table = Table(title="Stage-2 Knowledge Graph Link Complete", show_header=False)
+    table.add_column("Metric", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Database", summary.db_path)
+    table.add_row("Backend / Model", f"{summary.backend} ({summary.model}, device={summary.device})")
+    table.add_row(
+        "Documents",
+        f"linked={summary.documents_linked}, skipped={summary.documents_skipped}, total={summary.documents_total}",
+    )
+    table.add_row("Chunks processed", str(summary.chunks_processed))
+    table.add_row("Entities", f"{summary.entities_before} -> {summary.entities_after}")
+    table.add_row("Relations", f"{summary.relations_before} -> {summary.relations_after}")
+    if summary.relation_types:
+        top_rels = ", ".join(f"{k}: {v}" for k, v in list(summary.relation_types.items())[:8])
+        table.add_row("Top relation types", top_rels)
+    table.add_row("Elapsed", format_duration(summary.elapsed_seconds))
+    table.add_row("Failures", str(len(summary.failed)))
+    console.print(table)
+    for fail in summary.failed:
+        console.print(f"[red]FAILED[/red] {fail['file']}: {fail['error']}")
+
+
+@app.command("link")
+def cmd_link(
+    target: Optional[Path] = typer.Argument(
+        None,
+        help="Target folder/file whose sibling `.data/<name>/knowledge_graph.db` will be linked.",
+    ),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to doc_rag.toml."),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Override .data directory."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Override SQLite sqlite-vec DB path."),
+    backend: Optional[str] = typer.Option(
+        None,
+        "--backend",
+        "-b",
+        help="KG linking backend: gliner2 (default), llm, or heuristic.",
+    ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        "-m",
+        help="GLiNER2 model ID/path (default: fastino/gliner2.5-multi-v1).",
+    ),
+    device: Optional[str] = typer.Option(
+        None,
+        "--device",
+        help="Device for linking: auto, cpu, or cuda.",
+    ),
+    threshold: Optional[float] = typer.Option(
+        None,
+        "--threshold",
+        help="Entity confidence threshold for GLiNER2 (default: 0.40).",
+    ),
+    relation_threshold: Optional[float] = typer.Option(
+        None,
+        "--relation-threshold",
+        help="Relation confidence threshold for GLiNER2 (default: 0.40).",
+    ),
+    batch_size: Optional[int] = typer.Option(
+        None,
+        "--batch-size",
+        help="Inference batch size for GLiNER2 (default: 8).",
+    ),
+    file_filter: str = typer.Option(
+        "",
+        "--file",
+        help="Only link indexed documents whose name/path contains this substring.",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        "-f",
+        help="Re-link documents even if already linked with the same model and thresholds.",
+    ),
+) -> None:
+    """Stage-2 KG link: rebuild clean entities & semantic relations (GLiNER2/LLM) without re-indexing chunks."""
+    # Only pass cpu/cuda to _load_cfg; allow `auto` directly on cfg.linking.device
+    cfg_dev = device if (device and device.strip().lower() in ("cpu", "cuda")) else None
+    cfg = _load_cfg(config, target_folder=target, data_dir=data_dir, db_path=db, device=cfg_dev)
+
+    if backend is not None:
+        b = backend.strip().lower()
+        if b not in ("gliner2", "llm", "heuristic"):
+            raise typer.BadParameter("backend must be 'gliner2', 'llm', or 'heuristic'")
+        cfg.linking.backend = b  # type: ignore[assignment]
+    if model is not None:
+        cfg.linking.model = model.strip()
+    if device is not None:
+        d = device.strip().lower()
+        if d not in ("auto", "cpu", "cuda"):
+            raise typer.BadParameter("device must be 'auto', 'cpu', or 'cuda'")
+        cfg.linking.device = d  # type: ignore[assignment]
+    if threshold is not None:
+        cfg.linking.threshold = max(0.05, min(0.99, float(threshold)))
+    if relation_threshold is not None:
+        cfg.linking.relation_threshold = max(0.05, min(0.99, float(relation_threshold)))
+    if batch_size is not None:
+        cfg.linking.batch_size = max(1, int(batch_size))
+
+    try:
+        with KnowledgeGraphLinker(cfg) as linker:
+            summary = linker.link_database(
+                force=force,
+                file_filter=file_filter,
+                on_progress=lambda msg: console.print(f"[dim]>[/dim] {msg}"),
+            )
+    except (FileNotFoundError, RuntimeError) as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    _print_link_summary(summary)
 
 
 def _run_search(

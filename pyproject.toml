@@ -56,6 +56,11 @@ converters-extra = [
     "xlrd>=2.0.1",
     "markitdown>=0.1.0",
 ]
+# Optional GLiNER2 / GLiNER2.5 multilingual encoder for Stage-2 `doc-rag link` KG entity & relation extraction
+kg-gliner = [
+    "gliner2[local]>=2.0.0",
+    "huggingface-hub>=0.20,<2.0",
+]
 dev = [
     "pytest>=8.2.0",
     "pytest-asyncio>=0.23.0",

@@ -142,6 +142,48 @@ class IndexingConfig(BaseModel):
         return 4 if llm_config.device == "cuda" else 1
 
 
+class LinkingConfig(BaseModel):
+    """Stage-2 Knowledge Graph entity & relation linking (`doc-rag link`)."""
+
+    backend: Literal["gliner2", "llm", "heuristic"] = "gliner2"
+    model: str = "fastino/gliner2.5-multi-v1"
+    device: Literal["auto", "cpu", "cuda"] = "auto"
+    threshold: float = 0.40
+    relation_threshold: float = 0.40
+    endpoint_min_confidence: float = 0.35
+    batch_size: int = 8
+    max_entities_per_chunk: int = 12
+    max_relations_per_chunk: int = 12
+    # Merge high-precision deterministic abbreviation pairs (`Full (ABBR)`) with GLiNER2 output
+    keep_abbreviation_relations: bool = True
+    # GLiNER2 entity label -> doc-rag KG entity_type
+    entity_label_map: dict[str, str] = Field(
+        default_factory=lambda: {
+            "organization": "ORG",
+            "person": "PERSON",
+            "product": "PRODUCT",
+            "technology": "TECH",
+            "location": "LOCATION",
+            "metric": "METRIC",
+            "concept": "CONCEPT",
+        }
+    )
+    # Concise semantic relation predicates for GLiNER2 relation extraction
+    relation_labels: list[str] = Field(
+        default_factory=lambda: [
+            "founder_of",
+            "created_by",
+            "published_by",
+            "uses",
+            "part_of",
+            "located_in",
+            "manages",
+            "measures",
+            "applies_to",
+        ]
+    )
+
+
 class SearchConfig(BaseModel):
     top_k: int = 8
     vector_weight: float = 0.67
@@ -181,6 +223,7 @@ class AppConfig(BaseModel):
     ocr: OCRConfig = Field(default_factory=OCRConfig)
     converter: ConverterConfig = Field(default_factory=ConverterConfig)
     indexing: IndexingConfig = Field(default_factory=IndexingConfig)
+    linking: LinkingConfig = Field(default_factory=LinkingConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     viewer: ViewerConfig = Field(default_factory=ViewerConfig)
@@ -263,6 +306,11 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_KG_CONCURRENCY": ("indexing", "kg_concurrency"),
         "DOC_RAG_KG_BATCH_CHARS": ("indexing", "kg_batch_chars"),
         "DOC_RAG_KG_LANGUAGE_RULES_DIR": ("indexing", "kg_language_rules_dir"),
+        "DOC_RAG_LINK_BACKEND": ("linking", "backend"),
+        "DOC_RAG_LINK_MODEL": ("linking", "model"),
+        "DOC_RAG_LINK_DEVICE": ("linking", "device"),
+        "DOC_RAG_LINK_THRESHOLD": ("linking", "threshold"),
+        "DOC_RAG_LINK_BATCH_SIZE": ("linking", "batch_size"),
         "DOC_RAG_SEARCH_GRAPH_WEIGHT": ("search", "graph_weight"),
     }
     for env_key, (section, field_name) in mapping.items():

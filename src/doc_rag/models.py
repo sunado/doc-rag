@@ -177,3 +177,24 @@ class IndexSummary:
     total_relations: int = 0
     ocr_tool_calls: int = 0
     ocr_fallbacks: int = 0
+
+
+@dataclass(slots=True)
+class LinkSummary:
+    """Summary returned by Stage-2 Knowledge Graph linking (`doc-rag link`)."""
+
+    db_path: str
+    backend: str
+    model: str
+    device: str
+    documents_total: int = 0
+    documents_linked: int = 0
+    documents_skipped: int = 0
+    chunks_processed: int = 0
+    entities_before: int = 0
+    entities_after: int = 0
+    relations_before: int = 0
+    relations_after: int = 0
+    relation_types: dict[str, int] = field(default_factory=dict)
+    elapsed_seconds: float = 0.0
+    failed: list[dict[str, str]] = field(default_factory=list)

@@ -15,11 +15,20 @@ from doc_rag.kg.languages import (
     load_language_rule,
     resolve_language_rules_for_text,
 )
+from doc_rag.kg.linker import (
+    CJKTokenSplitter,
+    GLiNER2KGExtractor,
+    KnowledgeGraphLinker,
+    parse_gliner2_output,
+)
 from doc_rag.kg.store import KnowledgeGraphStore
 
 __all__ = [
+    "CJKTokenSplitter",
+    "GLiNER2KGExtractor",
     "KGExtractionStats",
     "KnowledgeGraphExtractor",
+    "KnowledgeGraphLinker",
     "KnowledgeGraphStore",
     "LanguageRuleSet",
     "MergedLanguageRules",
@@ -28,6 +37,7 @@ __all__ = [
     "get_merged_language_rules",
     "list_available_languages",
     "load_language_rule",
+    "parse_gliner2_output",
     "resolve_language_rules_for_text",
     "should_use_heuristic_routing",
 ]

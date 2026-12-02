@@ -121,6 +121,21 @@ kg_languages = ["auto"]
 # Optional directory of custom `<lang>.toml` files overriding/extending built-in src/doc_rag/kg/languages/*.toml
 kg_language_rules_dir = ""
 
+[linking]
+# Stage-2 KG linking (`doc_rag link <folder>`): rebuilds clean entities & semantic relations
+# on top of already-indexed chunks without re-converting PDFs or re-embedding chunks.
+# Backends: "gliner2" (recommended fast multilingual encoder, install `doc-rag[kg-gliner]`), "llm", or "heuristic"
+backend = "gliner2"
+model = "fastino/gliner2.5-multi-v1"
+# "auto" picks cuda if PyTorch CUDA is available, else cpu
+device = "auto"
+threshold = 0.45
+relation_threshold = 0.45
+batch_size = 8
+max_entities_per_chunk = 12
+max_relations_per_chunk = 12
+keep_abbreviation_relations = true
+
 [search]
 top_k = 8
 # Default retrieval: Vector + FTS5 RRF (set graph_weight > 0 e.g. 0.15-0.25 to enable KG traversal)

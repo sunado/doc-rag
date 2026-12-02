@@ -446,3 +446,148 @@ def test_estimator_reflects_kg_optimizations(tmp_path: Path) -> None:
 
     # Batching + compact schema should significantly reduce estimated KG duration
     assert est_opt.kg_seconds < est_unopt.kg_seconds * 0.35
+
+
+def test_stage2_link_with_stub_gliner2_replaces_kg_and_is_incremental(tmp_path: Path) -> None:
+    from doc_rag.config import LinkingConfig
+    from doc_rag.kg.linker import (
+        CJKTokenSplitter,
+        GLiNER2KGExtractor,
+        KnowledgeGraphLinker,
+        parse_gliner2_output,
+    )
+
+    # 1) Verify CJKTokenSplitter splits Japanese Kanji/Katakana/Hiragana & keeps ASCII identifiers intact
+    splitter = CJKTokenSplitter()
+    toks = [t for t, _s, _e in splitter("国土交通省のFF-Dataは富山県で活用")]
+    assert "ff-data" in toks
+    assert "国" in toks and "富" in toks
+
+    # 2) Verify parse_gliner2_output filters low-confidence endpoints, self-substrings, and dangling parens
+    lcfg = LinkingConfig(threshold=0.40, relation_threshold=0.40, endpoint_min_confidence=0.35)
+    raw = {
+        "entities": {
+            "organization": [{"text": "日本政府観光局（JNTO", "confidence": 0.96}],
+            "product": [{"text": "訪日旅行データハンドブック", "confidence": 0.94}],
+            "concept": [{"text": "ページ 1", "confidence": 0.99}],  # noise must be stripped
+        },
+        "relation_extraction": {
+            "published_by": [
+                {
+                    "head": {"text": "訪日旅行データハンドブック", "confidence": 0.95},
+                    "tail": {"text": "日本政府観光局（JNTO", "confidence": 0.80},
+                    "confidence": 0.72,
+                },
+                {
+                    # Low endpoint confidence -> must be dropped
+                    "head": {"text": "JNTO", "confidence": 0.90},
+                    "tail": {"text": "Noise", "confidence": 0.15},
+                    "confidence": 0.60,
+                },
+                {
+                    # Self-substring -> must be dropped
+                    "head": {"text": "訪日旅行データハンドブック", "confidence": 0.90},
+                    "tail": {"text": "データハンドブック", "confidence": 0.80},
+                    "confidence": 0.80,
+                },
+            ]
+        },
+    }
+    parsed = parse_gliner2_output(
+        raw,
+        source_text="日本政府観光局（JNTO）は訪日旅行データハンドブックを発行している。",
+        config=lcfg,
+    )
+    ent_names = {e.name: e.entity_type for e in parsed.entities}
+    assert ent_names["日本政府観光局"] == "ORG"
+    assert ent_names["訪日旅行データハンドブック"] == "PRODUCT"
+    assert "ページ 1" not in ent_names
+    rel_set = {(r.source, r.relation_type, r.target) for r in parsed.relations}
+    assert ("訪日旅行データハンドブック", "PUBLISHED_BY", "日本政府観光局") in rel_set
+    assert ("JNTO", "ABBREVIATION_OF", "日本政府観光局") in rel_set
+    assert len([r for r in parsed.relations if r.relation_type == "PUBLISHED_BY"]) == 1
+
+    # 3) End-to-end Stage-1 `index` (heuristic) -> Stage-2 `link` (stub GLiNER2) without touching chunks
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "note.md").write_text(
+        "# Security Health\n\nCarlota Sage founded Pocket CISO to improve Security Health over NIST Maturity Model.\n",
+        encoding="utf-8",
+    )
+    cfg = AppConfig()
+    cfg.paths.temp_dir = tmp_path / ".temp"
+    cfg.paths.db_path = tmp_path / ".data" / "kg.db"
+    cfg.embedding.provider = "hash"
+    cfg.embedding.dimension = 64
+    cfg.ocr.enabled = False
+    cfg.indexing.extract_kg_with_llm = False
+    cfg.linking.backend = "gliner2"
+    cfg.linking.model = "stub/gliner2"
+
+    with DocumentIndexer(config=cfg) as indexer:
+        idx_summary = indexer.index_folder(docs_dir)
+    assert idx_summary.indexed == 1
+
+    class _StubSchema:
+        def entities(self, _e: Any) -> "_StubSchema":
+            return self
+        def relations(self, _r: Any) -> "_StubSchema":
+            return self
+
+    class _StubGLiNER2:
+        def __init__(self) -> None:
+            self.calls = 0
+        def create_schema(self) -> _StubSchema:
+            return _StubSchema()
+        def batch_extract(self, texts: list[str], *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+            self.calls += 1
+            return [
+                {
+                    "entities": {
+                        "person": [{"text": "Carlota Sage", "confidence": 0.99}],
+                        "organization": [{"text": "Pocket CISO", "confidence": 0.98}],
+                        "product": [{"text": "Security Health", "confidence": 0.92}],
+                    },
+                    "relation_extraction": {
+                        "founder_of": [
+                            {
+                                "head": {"text": "Carlota Sage", "confidence": 0.99},
+                                "tail": {"text": "Pocket CISO", "confidence": 0.98},
+                                "confidence": 0.91,
+                            }
+                        ]
+                    },
+                }
+                for _ in texts
+            ]
+
+    stub_model = _StubGLiNER2()
+    gliner_ext = GLiNER2KGExtractor(cfg.linking, model=stub_model)
+    with KnowledgeGraphLinker(cfg, gliner_extractor=gliner_ext) as linker:
+        s1 = linker.link_database()
+        assert s1.documents_linked == 1
+        assert s1.documents_skipped == 0
+        assert s1.relation_types.get("FOUNDER_OF") == 1
+        assert stub_model.calls == 1
+
+        # Second call without --force skips already-linked doc
+        s2 = linker.link_database(force=False)
+        assert s2.documents_linked == 0
+        assert s2.documents_skipped == 1
+        assert stub_model.calls == 1
+
+        # Force re-links cleanly
+        s3 = linker.link_database(force=True)
+        assert s3.documents_linked == 1
+        assert stub_model.calls == 2
+
+    with KnowledgeGraphStore(cfg.paths.db_path, embedding_dim=64) as store:
+        stats = store.get_stats()
+        assert stats["chunks"] == idx_summary.total_chunks
+        assert store.get_meta_value("kg_linker_backend") == "gliner2"
+        ent_types = {
+            r["name"]: r["entity_type"]
+            for r in store.conn.execute("SELECT name, entity_type FROM entities").fetchall()
+        }
+        assert ent_types.get("Carlota Sage") == "PERSON"
+        assert ent_types.get("Pocket CISO") == "ORG"

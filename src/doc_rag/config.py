@@ -197,8 +197,10 @@ class SearchConfig(BaseModel):
     graph_hops: int = 1
     rrf_k: int = 60
     max_context_chars: int = 10000
-    # Compact / MCP snippet sizes (query-centered extractive snippets vs short citation previews after LLM synthesis)
+    # Compact / MCP snippet budgets: adaptive rank-weighted 1-shot budget so top hits stay complete
     snippet_chars: int = 380
+    top_snippet_chars: int = 1150
+    compact_max_total_chars: int = 2600
     citation_preview_chars: int = 160
 
 
@@ -206,6 +208,10 @@ class MCPConfig(BaseModel):
     transport: Literal["stdio", "streamable-http", "sse"] = "stdio"
     host: str = "127.0.0.1"
     port: int = 8765
+    # Token-lean tool results by default: minified JSON text (no duplicated structuredContent),
+    # deduplicated `files` maps, short positions, and no hashes/temp paths. Tools accept
+    # `compact=False` per call for the verbose payload.
+    compact: bool = True
 
 
 class ViewerConfig(BaseModel):
@@ -324,7 +330,10 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_SEARCH_AUTO_ENABLE_LINKED_GRAPH": ("search", "auto_enable_linked_graph"),
         "DOC_RAG_SEARCH_LINKED_GRAPH_WEIGHT": ("search", "linked_graph_weight"),
         "DOC_RAG_SEARCH_SNIPPET_CHARS": ("search", "snippet_chars"),
+        "DOC_RAG_SEARCH_TOP_SNIPPET_CHARS": ("search", "top_snippet_chars"),
+        "DOC_RAG_SEARCH_COMPACT_MAX_TOTAL_CHARS": ("search", "compact_max_total_chars"),
         "DOC_RAG_SEARCH_CITATION_PREVIEW_CHARS": ("search", "citation_preview_chars"),
+        "DOC_RAG_MCP_COMPACT": ("mcp", "compact"),
     }
     for env_key, (section, field_name) in mapping.items():
         val = os.environ.get(env_key)

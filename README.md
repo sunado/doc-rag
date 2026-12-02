@@ -117,6 +117,8 @@ doc_rag serve-mcp --target /path/to/my_docs --transport streamable-http --port 8
 }
 ```
 
+MCP tools return **compact, token-lean results by default** (minified JSON, deduplicated `files` map, short positions). Pass `compact: false` on a tool call, or set `[mcp] compact = false` / `DOC_RAG_MCP_COMPACT=false`, for verbose payloads.
+
 Configuration defaults can be customized via `doc_rag.toml` (see [doc_rag.toml.example](doc_rag.toml.example)) or `DOC_RAG_*` environment variables.
 
 ## License

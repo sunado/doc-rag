@@ -100,6 +100,37 @@ class KGExtractionResult:
     relations: list[RelationItem] = field(default_factory=list)
 
 
+def compact_position_label(
+    *,
+    page_or_sheet: str | None,
+    section_title: str | None,
+    file_name: str | None,
+    start_line: int | None,
+    end_line: int | None,
+    fallback: str = "",
+) -> str:
+    """Short location string without byte-offset noise (e.g. `Page 29, L610-653`)."""
+    parts: list[str] = []
+    loc = (page_or_sheet or "").strip()
+    if loc and loc.lower() != "document":
+        parts.append(loc)
+    sec = (section_title or "").strip()
+    sec_low = sec.lower()
+    if (
+        sec
+        and sec_low != loc.lower()
+        and sec_low != (file_name or "").strip().lower()
+        and not sec_low.startswith("page ")
+        and not sec_low.startswith("ocr content (")
+    ):
+        parts.append(sec[:48])
+    start = int(start_line or 0)
+    end = int(end_line or 0)
+    if start > 0:
+        parts.append(f"L{start}" if end <= start else f"L{start}-{end}")
+    return ", ".join(parts) if parts else fallback
+
+
 @dataclass(slots=True)
 class SearchHit:
     """A ranked evidence chunk returned by hybrid search."""
@@ -146,21 +177,34 @@ class SearchHit:
             "content": self.content,
         }
 
+    def compact_position(self) -> str:
+        """Short location string without byte-offset noise (e.g. `Page 29, L610-653`)."""
+        return compact_position_label(
+            page_or_sheet=self.page_or_sheet,
+            section_title=self.section_title,
+            file_name=self.file_name,
+            start_line=self.start_line,
+            end_line=self.end_line,
+            fallback=self.position_label,
+        )
+
     def to_compact_dict(
         self,
         *,
         snippet: str | None = None,
         max_snippet_chars: int = 380,
         include_content: bool = False,
+        file_ref: str | None = None,
     ) -> dict[str, Any]:
         """Return a token-efficient flat representation with a query-focused snippet (or full content)."""
-        item: dict[str, Any] = {
-            "chunk_id": self.chunk_id,
-            "file_name": self.file_name,
-            "file_path": self.file_path,
-            "position": self.position_label,
-            "score": round(self.score, 6),
-        }
+        item: dict[str, Any] = {"chunk_id": self.chunk_id}
+        if file_ref is not None:
+            item["file"] = file_ref
+        else:
+            item["file_name"] = self.file_name
+            item["file_path"] = self.file_path
+        item["pos"] = self.compact_position()
+        item["score"] = round(self.score, 6)
         if include_content:
             item["content"] = self.content
             return item
@@ -193,34 +237,72 @@ class HybridSearchResponse:
         self,
         *,
         snippet_chars: int = 380,
+        top_snippet_chars: int | None = None,
+        max_total_chars: int = 2600,
         citation_preview_chars: int = 160,
         include_full_content: bool = False,
         max_graph_triples: int = 6,
     ) -> dict[str, Any]:
         """Return a token-lean payload designed for MCP / AI assistants.
 
-        - Without LLM synthesis (`synthesized=False`): omits redundant extractive boilerplate and
-          returns query-focused snippets (`snippet_chars`) per hit; callers fetch full text on
-          demand via `get_chunk_context(chunk_id)`.
+        - Deduplicates repeated file paths into a top-level `files` map (`f1`, `f2`, ...).
+        - Without LLM synthesis (`synthesized=False`): uses an adaptive rank-weighted character
+          budget (`top_snippet_chars` for top 1-2 hits, `snippet_chars` for supporting hits, bounded
+          by `max_total_chars`) so the primary answer arrives complete in 1 shot without forcing a
+          follow-up `get_chunk_context` call.
         - With LLM synthesis (`synthesized=True`): returns the synthesized `answer` plus short
-          citation previews (`citation_preview_chars`) instead of duplicating full 2,000-char chunks.
+          citation previews (`citation_preview_chars`) instead of duplicating full chunks.
         """
         from doc_rag.search.snippet import extract_query_snippet
 
-        preview_budget = citation_preview_chars if self.synthesized else snippet_chars
-        sources: list[dict[str, Any]] = []
+        files_map: dict[str, str] = {}
+        path_to_ref: dict[str, str] = {}
         for hit in self.hits:
+            if hit.file_path not in path_to_ref:
+                ref = f"f{len(files_map) + 1}"
+                path_to_ref[hit.file_path] = ref
+                files_map[ref] = hit.file_path
+
+        sources: list[dict[str, Any]] = []
+        used_chars = 0
+        total_budget = max(snippet_chars, int(max_total_chars))
+        n_hits = len(self.hits)
+        eff_top_cap = max(snippet_chars, int(top_snippet_chars)) if top_snippet_chars is not None else snippet_chars
+
+        for idx, hit in enumerate(self.hits):
+            fref = path_to_ref[hit.file_path]
             if include_full_content:
-                sources.append(hit.to_compact_dict(include_content=True))
+                sources.append(hit.to_compact_dict(include_content=True, file_ref=fref))
+                continue
+
+            if self.synthesized:
+                slot_budget = citation_preview_chars
+                snip = extract_query_snippet(hit.content, self.query, max_chars=slot_budget)
             else:
-                snip = extract_query_snippet(hit.content, self.query, max_chars=preview_budget)
-                sources.append(
-                    hit.to_compact_dict(
-                        snippet=snip,
-                        max_snippet_chars=preview_budget,
-                        include_content=False,
-                    )
+                remaining_hits = n_hits - idx - 1
+                reserve_for_tail = remaining_hits * min(220, snippet_chars)
+                avail = max(160, total_budget - used_chars - reserve_for_tail)
+                if idx < 2 and top_snippet_chars is not None:
+                    slot_budget = min(eff_top_cap, avail)
+                else:
+                    slot_budget = min(snippet_chars, max(160, total_budget - used_chars))
+                # Avoid pointless near-miss truncation that would trigger a follow-up read
+                raw_clean = hit.content.strip()
+                near_miss_margin = 120 if top_snippet_chars is not None else 0
+                if len(raw_clean) <= slot_budget + near_miss_margin and (used_chars + len(raw_clean) <= total_budget + near_miss_margin):
+                    snip = raw_clean
+                else:
+                    snip = extract_query_snippet(hit.content, self.query, max_chars=slot_budget)
+                used_chars += len(snip)
+
+            sources.append(
+                hit.to_compact_dict(
+                    snippet=snip,
+                    max_snippet_chars=slot_budget,
+                    include_content=False,
+                    file_ref=fref,
                 )
+            )
 
         compact_triples: list[str] = []
         seen_triples: set[tuple[str, str, str]] = set()
@@ -244,11 +326,13 @@ class HybridSearchResponse:
             out["synthesized"] = True
         elif not self.hits and self.answer:
             out["answer"] = self.answer
+        if files_map:
+            out["files"] = files_map
         out["sources"] = sources
         if compact_triples:
             out["graph_context"] = compact_triples
         if not include_full_content and any(s.get("truncated") for s in sources):
-            out["hint"] = "Call get_chunk_context(chunk_id) to read the full text of any truncated source."
+            out["hint"] = "Only call get_chunk_context(chunk_id) if a truncated source is missing needed detail."
         return out
 
 

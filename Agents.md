@@ -61,7 +61,7 @@ doc_rag/
 │   ├── indexer.py                 # (277L) DocumentIndexer (full index + SHA-256 incremental update)
 │   ├── data_artifacts.py          # (155L) Manages .data/<scope>/{hashes.json, README.md, LICENSE}
 │   ├── estimator.py               # (1070L) Read-only `doc_rag check` workload & time estimator
-│   ├── mcp_server.py              # (147L) MCP server (6 tools, mcp 1.x & 2.x compatible)
+│   ├── mcp_server.py              # (341L) MCP server (6 tools, compact results by default, mcp 1.x & 2.x compatible)
 │   ├── converters/
 │   │   ├── base.py                # (139L) SHA-256 hashing, discovery, location/image HTML markers, slugs
 │   │   ├── pipeline.py            # (143L) Dispatches by extension + runs LLM OCR tool calls on images
@@ -189,13 +189,15 @@ WAL mode + foreign keys enabled; `SCHEMA_VERSION = "1"`.
 | `doctor` | Check `sqlite-vec`, `llama-server`, `fastembed`, `gliner2`, CUDA, RapidOCR, PaddleOCR, LibreOffice/antiword |
 
 ### 3.6 MCP Server (`mcp_server.py`)
-Supports both `mcp >= 2.0` (`MCPServer`) and `mcp 1.x` (`FastMCP`). Exposes 6 tools:
-1. `hybrid_search(query, top_k=5, synthesize_answer=False, include_full_content=False, snippet_chars=None)` — defaults to token-lean, query-focused snippets (`380` chars, GFM table-header preserving) with zero local LLM latency; when `synthesize_answer=True`, returns the synthesized answer plus short citation previews (`160` chars) without duplicating full chunks
-2. `search_knowledge_graph(entity_query, hops=1)`
-3. `get_chunk_context(chunk_id, window=1)`
-4. `list_indexed_documents()`
-5. `get_index_stats()`
+Supports both `mcp >= 2.0` (`MCPServer`) and `mcp 1.x` (`FastMCP`). **Compact results by default** (`[mcp] compact = true`, env `DOC_RAG_MCP_COMPACT`): data tools are registered with `structured_output=False` and return minified JSON text, so results are not serialized with `indent=2` nor echoed into `structuredContent`. Every data tool accepts `compact=False` per call for the verbose payload. Exposes 6 tools:
+1. `hybrid_search(query, top_k=5, synthesize_answer=False, include_full_content=False, snippet_chars=None, compact=None)` — compact: 1-shot adaptive rank-weighted snippets (`top_snippet_chars=1150`, `snippet_chars=380`, `compact_max_total_chars=2600`) with deduplicated `files` map and zero local LLM latency; when `synthesize_answer=True`, returns the synthesized answer plus short citation previews (`160` chars). Verbose (`compact=False`): full `HybridSearchResponse.to_dict()` (full chunk text, position fields, rank signals, KG context)
+2. `search_knowledge_graph(entity_query, hops=1, compact=None)` — compact: entities as `Name (TYPE)`, relations as `Source -[REL]-> Target #chunk_id` (generic descriptions dropped), `files` map + `locations` with short `pos`
+3. `get_chunk_context(chunk_id, window=0, compact=None)` — returns the requested chunk without duplicating it inside `neighbor_chunks`; compact uses short `pos` (`Page 29, L610-653`)
+4. `list_indexed_documents(compact=None)` — compact: common `root` + relative `file` + `chunks` (hashes, sizes, temp paths, timestamps only in verbose)
+5. `get_index_stats(compact=None)`
 6. `ocr_image_to_markdown(image_path, prefer_markdown_table=True)`
+
+Measured on `sample/data1` (o200k tokens, previous dict output → compact default): `search_knowledge_graph` 1,984 → 841, `list_indexed_documents` 1,766 → 214, `hybrid_search` 992 → 886, `hybrid_search(synthesize_answer=True)` 749 → 562, `get_chunk_context` 432 → 403.
 
 ### 3.7 Web Viewer — doc-rag Lens (`viewer/`)
 Starlette + Uvicorn server (default `http://127.0.0.1:9749`), read-only `GraphDataService` with deterministic weighted label-propagation community detection:
@@ -239,7 +241,7 @@ Config loads in order: `AppConfig` defaults → TOML (`--config` or `./doc_rag.t
 
 ### Running Tests
 ```bash
-.venv/bin/pytest           # Run full suite (49 tests)
+.venv/bin/pytest           # Run full suite (53 tests)
 .venv/bin/pytest -k viewer # Run targeted subset
 ```
 
@@ -250,7 +252,7 @@ Config loads in order: `AppConfig` defaults → TOML (`--config` or `./doc_rag.t
 | `test_estimator_and_check.py` | 5 | Duration/byte formatters, read-only `check`, hash skipping/`--force`, live LLM probe, CLI table/JSON |
 | `test_indexer_and_update.py` | 4 | Full index + hash update + prune lifecycle, CLI end-to-end, port 9992 & sibling layout, FastEmbed/harrier dim handling |
 | `test_kg_optimizations.py` | 11 | Compact/verbose JSON parsing, chunk batching & dedup, smart routing & cache, parallel workers, HTTP 400 fallback, Stage-2 GLiNER2 linking & quality guards (windowing, table-relation suppression, hygiene, type/footnote gates) |
-| `test_kg_store_and_hybrid_search.py` | 8 | SQLite + `sqlite-vec` + FTS5 + KG hybrid search, heuristic noise filtering, IDF hub damping, EN/JA rules, harrier prefix + table-header chunking, per-DB auto-linked KG & re-index reset |
+| `test_kg_store_and_hybrid_search.py` | 11 | SQLite + `sqlite-vec` + FTS5 + KG hybrid search, heuristic noise filtering, IDF hub damping, EN/JA rules, harrier prefix + table-header chunking, per-DB auto-linked KG & re-index reset, compact-by-default MCP tool payloads |
 | `test_llm_ocr_tool_call.py` | 3 | LLM `ocr_parse_image` tool loop, truncation fallback, offline LLM direct OCR fallback |
 | `test_ocr_table_parser.py` | 7 | HTML `colspan`/`rowspan` → GFM, box-to-table layout, RapidOCR default engine, post-processing dedup, low-confidence retry, mixed EN/JA OCR scoring |
 | `test_viewer.py` | 3 | `GraphDataService`, file reader fallbacks, Starlette API & static UI, `view` DB path resolution |

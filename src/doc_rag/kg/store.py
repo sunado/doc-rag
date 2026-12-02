@@ -1029,20 +1029,35 @@ class KnowledgeGraphStore:
         ).fetchall()
         return {int(r["chunk_id"]): dict(r) for r in rows}
 
-    def get_chunk_with_neighbors(self, chunk_id: int, window: int = 1) -> dict[str, Any] | None:
-        """Fetch a chunk plus adjacent chunks from the same document for deeper inspection."""
+    def get_chunk_with_neighbors(self, chunk_id: int, window: int = 0) -> dict[str, Any] | None:
+        """Fetch a chunk and optional adjacent neighbor chunks (without duplicating the base chunk)."""
         base = self.get_chunks_by_ids([chunk_id]).get(chunk_id)
         if base is None:
             return None
+        out: dict[str, Any] = {
+            "chunk_id": base["chunk_id"],
+            "file_path": base["file_path"],
+            "position": base["position_label"],
+            "content": base["content"],
+        }
+        if window <= 0:
+            return out
         rows = self.conn.execute(
             """
-            SELECT id AS chunk_id, chunk_index, content, position_label,
-                   start_line, end_line, page_or_sheet, section_title
+            SELECT id AS chunk_id, chunk_index, content, position_label
             FROM chunks
-            WHERE doc_id = ? AND chunk_index BETWEEN ? AND ?
+            WHERE doc_id = ? AND chunk_index BETWEEN ? AND ? AND id != ?
             ORDER BY chunk_index
             """,
-            (base["doc_id"], base["chunk_index"] - window, base["chunk_index"] + window),
+            (base["doc_id"], base["chunk_index"] - window, base["chunk_index"] + window, chunk_id),
         ).fetchall()
-        base["neighbor_chunks"] = [dict(r) for r in rows]
-        return base
+        if rows:
+            out["neighbor_chunks"] = [
+                {
+                    "chunk_id": r["chunk_id"],
+                    "position": r["position_label"],
+                    "content": r["content"],
+                }
+                for r in rows
+            ]
+        return out

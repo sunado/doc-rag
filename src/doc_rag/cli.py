@@ -597,6 +597,8 @@ def _run_search(
         payload = (
             result.to_compact_dict(
                 snippet_chars=cfg.search.snippet_chars,
+                top_snippet_chars=cfg.search.top_snippet_chars,
+                max_total_chars=cfg.search.compact_max_total_chars,
                 citation_preview_chars=cfg.search.citation_preview_chars,
             )
             if compact
@@ -1063,6 +1065,8 @@ auto_enable_linked_graph = true
 linked_graph_weight = 0.15
 graph_hops = 1
 snippet_chars = 380
+top_snippet_chars = 1150
+compact_max_total_chars = 2600
 citation_preview_chars = 160
 
 [mcp]

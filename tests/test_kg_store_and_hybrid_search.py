@@ -637,10 +637,25 @@ def test_compact_hybrid_search_mcp_snippet_and_synthesized_modes(tmp_path: Path)
     cfg.embedding.provider = "hash"
     cfg.embedding.dimension = 64
 
-    # Build 5 large (~1,600 char) chunks so token savings are obvious
+    # Build 1 bare title-only chunk + 5 substantive chunks (one medium 900-char, others ~1,600-char)
     src_file = tmp_path / "report.md"
     pad = "Standard quarterly operational commentary with no special metrics or incidents. " * 16
-    chunks: list[ChunkRecord] = []
+    chunks: list[ChunkRecord] = [
+        ChunkRecord(
+            chunk_index=0,
+            content="# Cobalt Reactor Report.md",
+            position=SourcePosition(
+                file_path=str(src_file.resolve()),
+                file_name=src_file.name,
+                page_or_sheet="Document",
+                section_title="Cobalt Reactor Report.md",
+                start_line=1,
+                end_line=1,
+                char_start=0,
+                char_end=26,
+            ),
+        )
+    ]
     for i in range(5):
         body = (
             f"# Section {i + 1}\n\n{pad}\n\n"
@@ -648,17 +663,17 @@ def test_compact_hybrid_search_mcp_snippet_and_synthesized_modes(tmp_path: Path)
         )
         chunks.append(
             ChunkRecord(
-                chunk_index=i,
+                chunk_index=i + 1,
                 content=body,
                 position=SourcePosition(
                     file_path=str(src_file.resolve()),
                     file_name=src_file.name,
                     page_or_sheet=f"Page {i + 1}",
                     section_title=f"Section {i + 1}",
-                    start_line=i * 20 + 1,
-                    end_line=i * 20 + 18,
-                    char_start=i * 1500,
-                    char_end=i * 1500 + len(body),
+                    start_line=i * 20 + 2,
+                    end_line=i * 20 + 19,
+                    char_start=i * 1500 + 30,
+                    char_end=i * 1500 + 30 + len(body),
                 ),
             )
         )
@@ -681,23 +696,44 @@ def test_compact_hybrid_search_mcp_snippet_and_synthesized_modes(tmp_path: Path)
             entity_embeddings={},
         )
 
-        # #1: Pure hybrid search compact snippet mode (no LLM)
+        # #1: Pure hybrid search compact snippet mode (no LLM) + bare header chunk skipped
         engine_no_llm = HybridSearchEngine(store=store, embedding_client=emb, llm_client=None, config=cfg.search)
         res_raw = engine_no_llm.search("Cobalt Reactor thermal efficiency", top_k=5, synthesize_answer=False)
         assert res_raw.synthesized is False
+        assert all(h.content.strip() != "# Cobalt Reactor Report.md" for h in res_raw.hits)
+
         full_json = json.dumps(res_raw.to_dict(), ensure_ascii=False)
         compact_payload = res_raw.to_compact_dict(snippet_chars=320)
         compact_json = json.dumps(compact_payload, ensure_ascii=False)
 
         assert "answer" not in compact_payload  # no redundant extractive boilerplate
+        assert compact_payload["files"] == {"f1": str(src_file.resolve())}
         assert "hint" in compact_payload and "get_chunk_context" in compact_payload["hint"]
         assert len(compact_payload["sources"]) == 5
         for src in compact_payload["sources"]:
+            assert src["file"] == "f1"
+            assert "file_path" not in src and "file_name" not in src
+            assert "Chars" not in src["pos"]
             assert "snippet" in src and "content" not in src
             assert src["truncated"] is True
             assert "Cobalt Reactor" in src["snippet"]
             assert len(src["snippet"]) <= 340
-        assert len(compact_json) < len(full_json) * 0.45
+        assert len(compact_json) < len(full_json) * 0.40
+
+        # Adaptive rank-weighted budget gives top hits room (up to top_snippet_chars) while staying within total budget
+        adaptive_payload = res_raw.to_compact_dict(
+            snippet_chars=380,
+            top_snippet_chars=1150,
+            max_total_chars=2600,
+        )
+        assert len(adaptive_payload["sources"][0]["snippet"]) > len(adaptive_payload["sources"][-1]["snippet"])
+
+        # get_chunk_with_neighbors defaults to window=0 and never duplicates the base chunk inside neighbor_chunks
+        mid_cid = res_raw.hits[0].chunk_id
+        ctx0 = store.get_chunk_with_neighbors(mid_cid, window=0)
+        assert ctx0 is not None and "neighbor_chunks" not in ctx0
+        ctx1 = store.get_chunk_with_neighbors(mid_cid, window=1)
+        assert ctx1 is not None and all(nb["chunk_id"] != mid_cid for nb in ctx1.get("neighbor_chunks", []))
 
         # #2: Synthesized answer mode returns short citation previews instead of full chunks
         mock_llm = MagicMock()
@@ -740,3 +776,105 @@ def test_compact_hybrid_search_mcp_snippet_and_synthesized_modes(tmp_path: Path)
     mcp = create_mcp_server(cfg)
     assert mcp.name == "doc-rag"
     emb.close()
+
+
+def test_mcp_tools_return_compact_results_by_default(tmp_path: Path) -> None:
+    import asyncio
+    import json
+
+    from doc_rag.models import EntityItem, RelationItem
+
+    cfg = AppConfig()
+    assert cfg.mcp.compact is True
+    cfg.paths.db_path = tmp_path / "mcp_kg.db"
+    cfg.embedding.provider = "hash"
+    cfg.embedding.dimension = 64
+
+    src_file = tmp_path / "docs" / "owasp.md"
+    src_file.parent.mkdir()
+    markdown = (
+        '<!-- doc_rag:loc label="Page 1" -->\n'
+        "# OWASP Top 10 2025\n\n"
+        "A01:2025 Broken Access Control. A02:2025 Security Misconfiguration.\n"
+        "OWASP ZAP is a DAST scanner maintained by the OWASP community.\n"
+    )
+    src_file.write_text(markdown, encoding="utf-8")
+    chunks = chunk_markdown_document(markdown, source_path=src_file, chunk_size=400, chunk_overlap=40)
+    emb = EmbeddingClient(cfg.embedding)
+    with KnowledgeGraphStore(cfg.paths.db_path, embedding_dim=64) as store:
+        store.upsert_document(
+            file_path=str(src_file.resolve()),
+            file_name=src_file.name,
+            file_ext=".md",
+            file_hash="a" * 64,
+            file_size=len(markdown),
+            mtime=1.0,
+            temp_md_path=str(tmp_path / "owasp_tmp.md"),
+            chunks=chunks,
+            chunk_embeddings=emb.embed_texts([c.content for c in chunks]),
+            chunk_entities=[
+                [
+                    EntityItem(name="OWASP", entity_type="ORG", description="Named term in document"),
+                    EntityItem(name="OWASP ZAP", entity_type="TECH", description="Named term in document"),
+                ]
+                for _ in chunks
+            ],
+            chunk_relations=[
+                [RelationItem(source="OWASP", target="OWASP ZAP", relation_type="MAINTAINS", description="long text")]
+                for _ in chunks
+            ],
+            entity_embeddings={},
+        )
+        chunk_id = next(iter(store.get_chunks_by_ids(list(range(1, 50))).keys()))
+    emb.close()
+
+    mcp = create_mcp_server(cfg)
+
+    async def _call(name: str, args: dict) -> tuple[str, object]:
+        res = await mcp.call_tool(name, args)
+        content = res.content if hasattr(res, "content") else res[0]
+        return "".join(c.text for c in content), getattr(res, "structured_content", None)
+
+    async def _run() -> None:
+        # hybrid_search: minified JSON text, files map, no duplicated structuredContent
+        text, structured = await _call("hybrid_search", {"query": "OWASP Top 10 2025"})
+        assert structured is None
+        assert "\n  " not in text  # minified, not indent=2
+        payload = json.loads(text)
+        assert payload["files"] == {"f1": str(src_file.resolve())}
+        assert all("snippet" in s and "content" not in s for s in payload["sources"])
+
+        verbose_text, _ = await _call("hybrid_search", {"query": "OWASP Top 10 2025", "compact": False})
+        verbose = json.loads(verbose_text)
+        assert "content" in verbose["sources"][0] and "signals" in verbose["sources"][0]
+        assert len(verbose_text) > len(text)
+
+        # list_indexed_documents: no hashes / temp paths, relative names under `root`
+        docs = json.loads((await _call("list_indexed_documents", {}))[0])
+        assert docs["count"] == 1
+        assert docs["root"] == str(src_file.parent.resolve())
+        assert docs["documents"][0]["file"] == "owasp.md"
+        assert "file_hash" not in docs["documents"][0] and "temp_md_path" not in docs["documents"][0]
+        docs_verbose = json.loads((await _call("list_indexed_documents", {"compact": False}))[0])
+        assert docs_verbose["documents"][0]["file_hash"] == "a" * 64
+
+        # search_knowledge_graph: string entities/relations, no generic descriptions
+        kg = json.loads((await _call("search_knowledge_graph", {"entity_query": "OWASP"}))[0])
+        assert "OWASP (ORG)" in kg["entities"]
+        assert any(r.startswith("OWASP -[MAINTAINS]-> OWASP ZAP") for r in kg["relations"])
+        assert "Named term in document" not in json.dumps(kg)
+        assert all(loc["file"] in kg["files"] for loc in kg["locations"])
+
+        # get_chunk_context: short `pos` without char offsets
+        ctx = json.loads((await _call("get_chunk_context", {"chunk_id": chunk_id}))[0])
+        assert ctx["chunk_id"] == chunk_id and "Chars" not in ctx["pos"]
+        ctx_verbose = json.loads((await _call("get_chunk_context", {"chunk_id": chunk_id, "compact": False}))[0])
+        assert "Chars" in ctx_verbose["position"]
+
+    asyncio.run(_run())
+
+    # Config / env opt-out flips the default to verbose
+    cfg.mcp.compact = False
+    mcp = create_mcp_server(cfg)
+    verbose_default = json.loads(asyncio.run(_call("list_indexed_documents", {}))[0])
+    assert "file_hash" in verbose_default["documents"][0]

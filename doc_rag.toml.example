@@ -147,14 +147,20 @@ auto_enable_linked_graph = true
 linked_graph_weight = 0.15
 graph_hops = 1
 rrf_k = 60
-# Compact / MCP query-focused snippet size (chars) and post-synthesis citation preview size
+# Compact / MCP adaptive 1-shot snippet budgets (top hits stay complete; supporting hits stay concise)
 snippet_chars = 380
+top_snippet_chars = 1150
+compact_max_total_chars = 2600
 citation_preview_chars = 160
 
 [mcp]
 transport = "stdio"
 host = "127.0.0.1"
 port = 8765
+# Token-lean tool results by default (minified JSON, `files` ref map, short `pos`, no hashes/temp paths,
+# no duplicated structuredContent). Set false (or DOC_RAG_MCP_COMPACT=false) for verbose payloads;
+# every tool also accepts `compact=false` per call.
+compact = true
 
 [viewer]
 # Local web UI (doc-rag Lens) launched via `doc_rag view`

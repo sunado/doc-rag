@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from doc_rag.config import SearchConfig
@@ -11,6 +12,18 @@ from doc_rag.llm.client import EmbeddingClient, LLMClient
 from doc_rag.models import HybridSearchResponse, SearchHit
 
 logger = logging.getLogger(__name__)
+
+_DOC_MARKER_RE = re.compile(r"<!--\s*doc_rag:[^>]*-->")
+_BARE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
+
+
+def _is_bare_heading_chunk(content: str) -> bool:
+    """Return True for single-line heading-only chunks (e.g. `# filename.pdf`) with no body text."""
+    cleaned = _DOC_MARKER_RE.sub("", content or "").strip()
+    if not cleaned or len(cleaned) > 160:
+        return False
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    return len(lines) == 1 and bool(_BARE_HEADING_RE.match(lines[0]))
 
 _ANSWER_SYSTEM_PROMPT = (
     "You are a precise document RAG assistant. Answer the user's question using ONLY the provided "
@@ -168,8 +181,22 @@ class HybridSearchEngine:
             else:
                 fused_scores[cid] = base
 
-        top_ids = sorted(candidate_ids, key=lambda cid: fused_scores[cid], reverse=True)[:k]
-        chunk_rows = self.store.get_chunks_by_ids(top_ids)
+        ranked_ids = sorted(candidate_ids, key=lambda cid: fused_scores[cid], reverse=True)
+        fetch_ids = ranked_ids[: k + 6]
+        chunk_rows = self.store.get_chunks_by_ids(fetch_ids)
+
+        content_ids: list[int] = []
+        heading_only_ids: list[int] = []
+        for cid in fetch_ids:
+            row = chunk_rows.get(cid)
+            if not row:
+                continue
+            if _is_bare_heading_chunk(str(row["content"])):
+                heading_only_ids.append(cid)
+            else:
+                content_ids.append(cid)
+        # Prefer substantive chunks over lone `# filename` header chunks; keep header-only only as fallback
+        top_ids = (content_ids if content_ids else heading_only_ids)[:k]
 
         hits: list[SearchHit] = []
         for cid in top_ids:

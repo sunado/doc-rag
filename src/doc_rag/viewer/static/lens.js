@@ -76,8 +76,18 @@
 
     // Explore / Reader state
     activeDocId: null,
-    activeDocData: null,
-    readerMode: "source", // source | markdown
+    activeDocData: null, // active metadata/graph context (original or converted)
+    activeOriginalData: null, // payload from /api/documents/{id}/original
+    activeConvertedData: null, // lazy payload from /api/documents/{id}/content
+    readerMode: "original", // original | converted
+    convertedSubMode: "source", // source | markdown
+    origTextSubMode: "lines", // lines | preview | table
+    origSlideMode: "all", // all | single
+    origPdfPage: 1,
+    origActiveSheetIdx: 0,
+    origActiveSlideNum: 1,
+    origImageActualSize: false,
+    pdfRenderedKey: null,
     readerRightTab: "entities", // entities | relations | chunks
     highlightChunkId: null,
     highlightStartLine: null,
@@ -1186,7 +1196,7 @@
 
     if (node.kind === "document") {
       try {
-        const docData = await apiJson(`/api/documents/${node.doc_id}/content`);
+        const docData = await apiJson(`/api/documents/${node.doc_id}/content?include_content=false`);
         renderDocumentInspector(docData);
       } catch (err) {
         $("#inspectorBody").innerHTML = `<div class="inspector-desc">Error: ${escHtml(err.message)}</div>`;
@@ -1497,6 +1507,115 @@
     });
   }
 
+  function parsePageFromLocation(locStr) {
+    if (!locStr) return null;
+    const m = String(locStr).match(/\bPage\s+(\d+)\b/i);
+    return m ? Math.max(1, Number(m[1])) : null;
+  }
+
+  function parseSlideFromLocation(locStr) {
+    if (!locStr) return null;
+    const m = String(locStr).match(/\bSlide\s+(\d+)\b/i);
+    return m ? Math.max(1, Number(m[1])) : null;
+  }
+
+  function parseSheetFromLocation(locStr) {
+    if (!locStr) return null;
+    const m = String(locStr).match(/\bSheet\s+['"]?([^'"|]+?)['"]?(?:\s*\||$)/i);
+    return m ? m[1].trim() : null;
+  }
+
+  function syncOriginalLocationFromChunk(chunk) {
+    if (!chunk) return;
+    const loc = chunk.page_or_sheet || chunk.position_label || "";
+    const orig = state.activeOriginalData && state.activeOriginalData.original;
+    if (!orig) return;
+
+    if (orig.viewer_type === "pdf") {
+      const p = parsePageFromLocation(loc) || parsePageFromLocation(chunk.position_label);
+      if (p != null) {
+        const maxP = orig.page_count || p;
+        state.origPdfPage = Math.max(1, Math.min(maxP, p));
+      }
+    } else if (orig.viewer_type === "slides") {
+      const s = parseSlideFromLocation(loc) || parseSlideFromLocation(chunk.position_label);
+      if (s != null) {
+        const maxS = orig.slide_count || s;
+        state.origActiveSlideNum = Math.max(1, Math.min(maxS, s));
+      }
+    } else if (orig.viewer_type === "spreadsheet") {
+      const sheetName = parseSheetFromLocation(loc) || parseSheetFromLocation(chunk.position_label);
+      if (sheetName && Array.isArray(orig.sheets)) {
+        const idx = orig.sheets.findIndex(
+          (sh) => sh.name.toLowerCase() === sheetName.toLowerCase()
+        );
+        if (idx >= 0) state.origActiveSheetIdx = idx;
+      }
+    }
+  }
+
+  async function ensureActiveModeData(docId) {
+    if (state.readerMode === "original") {
+      if (!state.activeOriginalData || state.activeDocId !== docId) {
+        state.activeOriginalData = await apiJson(`/api/documents/${docId}/original`);
+        const orig = state.activeOriginalData.original || {};
+        state.origPdfPage = 1;
+        state.origActiveSheetIdx = 0;
+        state.origActiveSlideNum = 1;
+        state.origImageActualSize = false;
+        state.pdfRenderedKey = null;
+        state.origTextSubMode = orig.is_csv ? "table" : "lines";
+      }
+      state.activeDocData = state.activeOriginalData;
+    } else {
+      if (!state.activeConvertedData || state.activeDocId !== docId) {
+        state.activeConvertedData = await apiJson(`/api/documents/${docId}/content`);
+      }
+      state.activeDocData = state.activeConvertedData;
+    }
+  }
+
+  async function switchReaderMode(mode) {
+    state.readerMode = mode;
+    $$("#readerModeSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.rmode === mode);
+    });
+    if (state.activeDocId == null) return;
+
+    const needsFetch =
+      (mode === "original" && !state.activeOriginalData) ||
+      (mode === "converted" && !state.activeConvertedData);
+    if (needsFetch) {
+      const vp = $("#readerViewport");
+      vp.classList.remove("orig-flex-viewport");
+      vp.innerHTML = `<div class="empty-state">Loading ${mode === "original" ? "original file" : "converted Markdown"}…</div>`;
+      state.pdfRenderedKey = null;
+    }
+    try {
+      await ensureActiveModeData(state.activeDocId);
+      const ch = getActiveHighlightChunk(state.activeDocData);
+      if (ch) syncOriginalLocationFromChunk(ch);
+      renderActiveDocument();
+    } catch (err) {
+      $("#readerViewport").innerHTML = `<div class="empty-state">Failed to load file: ${escHtml(err.message)}</div>`;
+    }
+  }
+
+  function getActiveHighlightChunk(data) {
+    if (!data || !Array.isArray(data.chunks) || data.chunks.length === 0) return null;
+    if (state.highlightChunkId != null) {
+      const found = data.chunks.find((c) => c.chunk_id === state.highlightChunkId);
+      if (found) return found;
+    }
+    if (state.highlightStartLine != null) {
+      const found = data.chunks.find(
+        (c) => c.start_line <= state.highlightStartLine && c.end_line >= state.highlightStartLine
+      );
+      if (found) return found;
+    }
+    return null;
+  }
+
   async function openDocumentInReader(docId, opts = {}) {
     switchView("explore");
 
@@ -1512,25 +1631,33 @@
       state.highlightOccIdx = 0;
     }
 
-    if (state.activeDocId !== docId || !state.activeDocData) {
+    const docChanged = state.activeDocId !== docId;
+    if (docChanged) {
       state.activeDocId = docId;
+      state.activeOriginalData = null;
+      state.activeConvertedData = null;
+      state.activeDocData = null;
+      state.pdfRenderedKey = null;
       renderDocTree($("#docTreeFilter").value || "");
-      $("#readerViewport").innerHTML = `<div class="empty-state">Loading file content…</div>`;
-      try {
-        state.activeDocData = await apiJson(`/api/documents/${docId}/content`);
-      } catch (err) {
-        $("#readerViewport").innerHTML = `<div class="empty-state">Failed to load file: ${escHtml(err.message)}</div>`;
-        return;
-      }
+      const vp = $("#readerViewport");
+      vp.classList.remove("orig-flex-viewport");
+      vp.innerHTML = `<div class="empty-state">Loading ${state.readerMode === "original" ? "original file" : "file content"}…</div>`;
     }
 
-    // Resolve chunk line range if chunkId provided without start/end
-    if (state.highlightChunkId != null && state.activeDocData) {
-      const ch = state.activeDocData.chunks.find((c) => c.chunk_id === state.highlightChunkId);
-      if (ch) {
-        state.highlightStartLine = ch.start_line;
-        state.highlightEndLine = ch.end_line;
-      }
+    try {
+      await ensureActiveModeData(docId);
+    } catch (err) {
+      $("#readerViewport").innerHTML = `<div class="empty-state">Failed to load file: ${escHtml(err.message)}</div>`;
+      return;
+    }
+
+    // Resolve chunk line range & original location (page/sheet/slide)
+    const ch = getActiveHighlightChunk(state.activeDocData);
+    if (ch) {
+      state.highlightChunkId = ch.chunk_id;
+      if (state.highlightStartLine == null) state.highlightStartLine = ch.start_line;
+      if (state.highlightEndLine == null) state.highlightEndLine = ch.end_line;
+      syncOriginalLocationFromChunk(ch);
     }
 
     renderActiveDocument();
@@ -1540,18 +1667,58 @@
     const data = state.activeDocData;
     if (!data) return;
     const doc = data.document;
+    const isOriginal = state.readerMode === "original";
+    const orig = isOriginal ? (data.original || {}) : null;
+
+    $$("#readerModeSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.rmode === state.readerMode);
+    });
 
     $("#readerFileName").textContent = doc.file_name;
-    $("#readerFilePath").textContent = `${doc.file_path}  (${data.total_lines} lines · ${data.chunks.length} chunks)`;
 
+    // Header subtitle & source badge
     const srcBadge = $("#readerSourceBadge");
     srcBadge.classList.remove("hidden");
-    const srcLabels = {
-      temp_md: "Converted Markdown (.temp)",
-      source_file: "Original Text Source",
-      chunks_reconstructed: "Reconstructed from DB Chunks",
-    };
-    srcBadge.textContent = srcLabels[data.content_source] || data.content_source;
+
+    if (isOriginal) {
+      let metaExtra = `${formatBytes(doc.file_size)} · ${data.chunks.length} chunks`;
+      let badgeTxt = `Original File (${doc.file_ext || "text"})`;
+      if (orig.viewer_type === "pdf") {
+        metaExtra = `${orig.page_count || "?"} pages · ${formatBytes(doc.file_size)} · ${data.chunks.length} chunks`;
+        badgeTxt = `Original PDF${orig.page_count ? ` (${orig.page_count}p)` : ""}`;
+      } else if (orig.viewer_type === "spreadsheet") {
+        const sc = (orig.sheets || []).length;
+        metaExtra = `${sc} sheet(s) · ${formatBytes(doc.file_size)} · ${data.chunks.length} chunks`;
+        badgeTxt = `Original Workbook (${sc} sheet${sc === 1 ? "" : "s"})`;
+      } else if (orig.viewer_type === "docx") {
+        const bc = (orig.blocks || []).length;
+        metaExtra = `${bc} blocks · ${formatBytes(doc.file_size)} · ${data.chunks.length} chunks`;
+        badgeTxt = orig.converted_from ? `Original ${orig.converted_from.toUpperCase()}` : "Original DOCX";
+      } else if (orig.viewer_type === "slides") {
+        const sc = orig.slide_count || (orig.slides || []).length;
+        metaExtra = `${sc} slide(s) · ${formatBytes(doc.file_size)} · ${data.chunks.length} chunks`;
+        badgeTxt = `Original Slides (${sc})`;
+      } else if (orig.viewer_type === "text") {
+        metaExtra = `${orig.total_lines || 0} lines · ${formatBytes(doc.file_size)} · ${data.chunks.length} chunks`;
+        badgeTxt = `Original Source (${doc.file_ext || "text"})`;
+      } else if (orig.viewer_type === "image") {
+        badgeTxt = `Original Image (${doc.file_ext || ""})`;
+      } else if (orig.viewer_type === "missing") {
+        badgeTxt = "Original Missing on Disk";
+      } else if (orig.viewer_type === "binary" || orig.viewer_type === "error") {
+        badgeTxt = "Original Preview Unavailable";
+      }
+      $("#readerFilePath").textContent = `${doc.file_path}  (${metaExtra})`;
+      srcBadge.textContent = badgeTxt;
+    } else {
+      $("#readerFilePath").textContent = `${doc.file_path}  (${data.total_lines || 0} lines · ${data.chunks.length} chunks)`;
+      const srcLabels = {
+        temp_md: "Converted Markdown (.temp)",
+        source_file: "Original Text Source",
+        chunks_reconstructed: "Reconstructed from DB Chunks",
+      };
+      srcBadge.textContent = srcLabels[data.content_source] || data.content_source;
+    }
 
     const showGalaxyBtn = $("#readerShowInGalaxyBtn");
     showGalaxyBtn.classList.remove("hidden");
@@ -1565,21 +1732,30 @@
     }
 
     // Highlight Banner
+    const activeChunk = getActiveHighlightChunk(data);
     const banner = $("#readerHighlightBanner");
-    if (state.highlightStartLine != null || state.highlightEntityName) {
+    if (state.highlightStartLine != null || state.highlightEntityName || activeChunk) {
       banner.classList.remove("hidden");
       const parts = [];
       if (state.highlightEntityName) {
         parts.push(`<strong>Entity:</strong> ${escHtml(state.highlightEntityName)}`);
       }
-      if (state.highlightStartLine != null) {
-        const endL = state.highlightEndLine || state.highlightStartLine;
-        parts.push(`<strong>Lines:</strong> ${state.highlightStartLine}–${endL}`);
+      if (activeChunk && activeChunk.page_or_sheet && activeChunk.page_or_sheet !== "Document") {
+        parts.push(`<strong>Location:</strong> ${escHtml(activeChunk.page_or_sheet)}`);
+      }
+      if (activeChunk && activeChunk.section_title) {
+        parts.push(`<strong>Section:</strong> ${escHtml(activeChunk.section_title)}`);
+      }
+      if (!isOriginal || (orig && orig.viewer_type === "text")) {
+        if (state.highlightStartLine != null) {
+          const endL = state.highlightEndLine || state.highlightStartLine;
+          parts.push(`<strong>Lines:</strong> ${state.highlightStartLine}–${endL}`);
+        }
       }
       if (state.highlightOccurrences.length > 1) {
         parts.push(`<strong>Occurrence:</strong> ${state.highlightOccIdx + 1} / ${state.highlightOccurrences.length}`);
       }
-      $("#readerHighlightInfo").innerHTML = parts.join(" &nbsp;·&nbsp; ");
+      $("#readerHighlightInfo").innerHTML = parts.join(" &nbsp;·&nbsp; ") || "Active chunk highlighted";
 
       const multi = state.highlightOccurrences.length > 1;
       $("#readerPrevOccBtn").classList.toggle("hidden", !multi);
@@ -1595,9 +1771,11 @@
       strip.innerHTML = data.chunks
         .map((ch) => {
           const active = ch.chunk_id === state.highlightChunkId ? "active" : "";
-          const label = ch.page_or_sheet || ch.section_title || `Chunk #${ch.chunk_index + 1}`;
-          const shortLbl = label.length > 22 ? label.slice(0, 21) + "…" : label;
-          return `<button class="chunk-pill ${active}" data-strip-chunk="${ch.chunk_id}" title="${escHtml(ch.position_label)}">${escHtml(shortLbl)} (L${ch.start_line})</button>`;
+          const loc = ch.page_or_sheet && ch.page_or_sheet !== "Document" ? ch.page_or_sheet : "";
+          const label = loc || ch.section_title || `Chunk #${ch.chunk_index + 1}`;
+          const shortLbl = label.length > 24 ? label.slice(0, 23) + "…" : label;
+          const suffix = loc ? "" : ` (L${ch.start_line})`;
+          return `<button class="chunk-pill ${active}" data-strip-chunk="${ch.chunk_id}" title="${escHtml(ch.position_label)}">${escHtml(shortLbl)}${suffix}</button>`;
         })
         .join("");
 
@@ -1609,6 +1787,7 @@
           state.highlightChunkId = ch.chunk_id;
           state.highlightStartLine = ch.start_line;
           state.highlightEndLine = ch.end_line;
+          syncOriginalLocationFromChunk(ch);
           renderActiveDocument();
         });
       });
@@ -1617,15 +1796,751 @@
     }
 
     // Render content viewport
-    if (state.readerMode === "markdown") {
-      renderMarkdownContent(data);
+    if (isOriginal) {
+      renderOriginalContent(data, activeChunk);
     } else {
-      renderSourceLinesContent(data);
+      state.pdfRenderedKey = null;
+      renderConvertedContent(data);
     }
 
     // Render Right Sidebar context
     $("#docEntityCount").textContent = String(data.entities.length);
     renderDocContextRightbar(data);
+  }
+
+  // ==================== ORIGINAL FILE VIEWERS ====================
+  function renderOriginalContent(data, activeChunk) {
+    const orig = data.original || { viewer_type: "missing" };
+    const doc = data.document;
+    const viewport = $("#readerViewport");
+
+    if (orig.viewer_type === "pdf") {
+      renderOriginalPdf(doc, orig);
+      return;
+    }
+
+    state.pdfRenderedKey = null;
+
+    if (orig.viewer_type === "spreadsheet") {
+      renderOriginalSpreadsheet(doc, orig, activeChunk);
+    } else if (orig.viewer_type === "docx") {
+      renderOriginalDocx(doc, orig, activeChunk);
+    } else if (orig.viewer_type === "slides") {
+      renderOriginalSlides(doc, orig, activeChunk);
+    } else if (orig.viewer_type === "text") {
+      renderOriginalText(doc, orig, activeChunk);
+    } else if (orig.viewer_type === "image") {
+      renderOriginalImage(doc, orig);
+    } else {
+      viewport.classList.remove("orig-flex-viewport");
+      const reason = orig.reason || "Original file could not be rendered inline.";
+      viewport.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon">📄</div>
+          <h3>Original File Preview Unavailable</h3>
+          <p>${escHtml(reason)}</p>
+          <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap;justify-content:center">
+            ${doc.source_exists ? `<a class="btn-secondary" href="/api/documents/${doc.id}/raw?download=1" target="_blank" rel="noopener">Download Original ↗</a>` : ""}
+            <button id="btnFallbackConverted" class="btn-primary">View Converted MD / Indexed Chunks</button>
+          </div>
+        </div>
+      `;
+      const fb = $("#btnFallbackConverted");
+      if (fb) fb.addEventListener("click", () => switchReaderMode("converted"));
+    }
+  }
+
+  function renderOriginalPdf(doc, orig) {
+    const viewport = $("#readerViewport");
+    const totalPages = orig.page_count || 0;
+    const curPage = totalPages > 0 ? Math.max(1, Math.min(totalPages, state.origPdfPage || 1)) : (state.origPdfPage || 1);
+    state.origPdfPage = curPage;
+
+    const key = `${doc.id}:${curPage}`;
+    if (state.pdfRenderedKey === key && viewport.querySelector(".orig-pdf-frame")) {
+      // Already displaying this exact doc+page; avoid flickering iframe reload
+      const inp = $("#origPdfPageInput");
+      if (inp) inp.value = String(curPage);
+      return;
+    }
+
+    viewport.classList.add("orig-flex-viewport");
+    const pdfUrl = `${orig.raw_url}?p=${curPage}#page=${curPage}&view=FitH`;
+    viewport.innerHTML = `
+      <div class="orig-toolbar">
+        <div class="orig-toolbar-group">
+          <button id="origPdfPrevBtn" class="btn-secondary compact" ${curPage <= 1 ? "disabled" : ""}>‹ Prev</button>
+          <span class="orig-toolbar-meta">Page</span>
+          <input id="origPdfPageInput" class="orig-page-input" type="number" min="1" ${totalPages ? `max="${totalPages}"` : ""} value="${curPage}" />
+          <span class="orig-toolbar-meta">${totalPages ? `/ ${totalPages}` : ""}</span>
+          <button id="origPdfNextBtn" class="btn-secondary compact" ${totalPages && curPage >= totalPages ? "disabled" : ""}>Next ›</button>
+        </div>
+        <div class="orig-toolbar-group">
+          <span class="orig-toolbar-meta">Native PDF Viewer</span>
+          <a class="btn-secondary compact" href="${orig.raw_url}#page=${curPage}" target="_blank" rel="noopener">Open in New Tab ↗</a>
+        </div>
+      </div>
+      <div class="orig-pdf-wrap">
+        <iframe class="orig-pdf-frame" src="${escHtml(pdfUrl)}" title="${escHtml(doc.file_name)}"></iframe>
+      </div>
+    `;
+    state.pdfRenderedKey = key;
+
+    const goPage = (p) => {
+      const next = Math.max(1, totalPages ? Math.min(totalPages, p) : p);
+      if (next === state.origPdfPage) return;
+      state.origPdfPage = next;
+      renderOriginalPdf(doc, orig);
+    };
+
+    const prevBtn = $("#origPdfPrevBtn");
+    const nextBtn = $("#origPdfNextBtn");
+    const pageInp = $("#origPdfPageInput");
+    if (prevBtn) prevBtn.addEventListener("click", () => goPage(state.origPdfPage - 1));
+    if (nextBtn) nextBtn.addEventListener("click", () => goPage(state.origPdfPage + 1));
+    if (pageInp) {
+      pageInp.addEventListener("change", () => {
+        const v = Number(pageInp.value);
+        if (Number.isFinite(v) && v >= 1) goPage(Math.floor(v));
+      });
+      pageInp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          const v = Number(pageInp.value);
+          if (Number.isFinite(v) && v >= 1) goPage(Math.floor(v));
+        }
+      });
+    }
+  }
+
+  function extractChunkMatchTokens(chunk) {
+    if (!chunk || !chunk.content) return [];
+    const lines = String(chunk.content)
+      .split("\n")
+      .map((l) => l.replace(/<!--[\s\S]*?-->/g, "").replace(/^[#>*|\s-]+/, "").trim())
+      .filter((l) => l.length >= 6 && !/^[-|:\s]+$/.test(l));
+    const tokens = [];
+    for (const line of lines.slice(0, 6)) {
+      if (line.includes("|")) {
+        for (const cell of line.split("|")) {
+          const c = cell.trim();
+          if (c.length >= 4 && !/^[-:\s]+$/.test(c)) tokens.push(c.toLowerCase());
+        }
+      } else {
+        tokens.push(line.slice(0, 80).toLowerCase());
+      }
+      if (tokens.length >= 8) break;
+    }
+    return tokens;
+  }
+
+  function renderOriginalSpreadsheet(doc, orig, activeChunk) {
+    const viewport = $("#readerViewport");
+    viewport.classList.add("orig-flex-viewport");
+
+    const sheets = orig.sheets || [];
+    if (sheets.length === 0) {
+      viewport.innerHTML = `<div class="empty-state">This workbook has no sheets.</div>`;
+      return;
+    }
+
+    const activeIdx = Math.max(0, Math.min(sheets.length - 1, state.origActiveSheetIdx || 0));
+    state.origActiveSheetIdx = activeIdx;
+    const sheet = sheets[activeIdx];
+    const term = state.highlightEntityName;
+    const termLower = (term || "").toLowerCase();
+    const chunkTokens = extractChunkMatchTokens(activeChunk);
+
+    const tabsHtml = sheets
+      .map(
+        (sh, idx) => `
+        <button class="orig-sheet-tab${idx === activeIdx ? " active" : ""}" data-sheet-idx="${idx}">
+          <span>${escHtml(sh.name)}</span>
+          <span class="orig-sheet-dim">${sh.total_rows}×${sh.total_cols}</span>
+        </button>
+      `
+      )
+      .join("");
+
+    const noticeHtml =
+      sheet.truncated_rows || sheet.truncated_cols
+        ? `<div class="orig-notice-bar">Showing ${sheet.shown_rows} of ${sheet.total_rows} rows and ${sheet.shown_cols} of ${sheet.total_cols} columns for smooth performance. Use <strong>Open Raw ↗</strong> to download the full workbook.</div>`
+        : "";
+
+    let tableHtml = "";
+    let firstMatchedRowId = null;
+
+    if (!sheet.rows || sheet.rows.length === 0) {
+      tableHtml = `<div class="empty-state" style="padding:40px">Sheet "${escHtml(sheet.name)}" is empty.</div>`;
+    } else {
+      const colHeaders = (sheet.col_headers || [])
+        .map((ch) => `<th>${escHtml(ch)}</th>`)
+        .join("");
+
+      const bodyRows = sheet.rows
+        .map((rowObj) => {
+          const rowTextLower = rowObj.cells.map((c) => c.v || "").join(" ").toLowerCase();
+          let isHl = false;
+          if (termLower && termLower.length >= 2 && rowTextLower.includes(termLower)) {
+            isHl = true;
+          } else if (chunkTokens.length > 0 && rowTextLower.trim().length > 0) {
+            let hits = 0;
+            for (const tk of chunkTokens) {
+              if (rowTextLower.includes(tk)) hits++;
+            }
+            if (hits >= 2 || (chunkTokens.length === 1 && hits === 1 && chunkTokens[0].length >= 10)) {
+              isHl = true;
+            }
+          }
+          const rowId = `orig-xl-r-${rowObj.r}`;
+          if (isHl && !firstMatchedRowId) firstMatchedRowId = rowId;
+
+          const tds = rowObj.cells
+            .map((cell) => {
+              const attrs = [];
+              if (cell.cs && cell.cs > 1) attrs.push(`colspan="${cell.cs}"`);
+              if (cell.rs && cell.rs > 1) attrs.push(`rowspan="${cell.rs}"`);
+              if (cell.num) attrs.push(`class="num"`);
+              const htmlVal = highlightTermHtml(cell.v || "", term);
+              return `<td ${attrs.join(" ")}>${htmlVal || "&nbsp;"}</td>`;
+            })
+            .join("");
+
+          return `<tr id="${rowId}" class="${isHl ? "orig-row-hl" : ""}"><td class="orig-row-num">${rowObj.r}</td>${tds}</tr>`;
+        })
+        .join("");
+
+      tableHtml = `
+        <table class="orig-xlsx-table">
+          <thead><tr><th class="orig-row-num">#</th>${colHeaders}</tr></thead>
+          <tbody>${bodyRows}</tbody>
+        </table>
+      `;
+    }
+
+    const imgsHtml =
+      sheet.images && sheet.images.length > 0
+        ? `<div class="orig-sheet-images">${sheet.images.map((src) => `<img src="${src}" alt="Embedded worksheet image" />`).join("")}</div>`
+        : "";
+
+    viewport.innerHTML = `
+      <div class="orig-sheet-tabs">${tabsHtml}</div>
+      ${noticeHtml}
+      <div class="orig-xlsx-scroll">${tableHtml}${imgsHtml}</div>
+    `;
+
+    viewport.querySelectorAll("[data-sheet-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.origActiveSheetIdx = Number(btn.dataset.sheetIdx);
+        renderOriginalSpreadsheet(doc, orig, activeChunk);
+      });
+    });
+
+    if (firstMatchedRowId) {
+      const target = document.getElementById(firstMatchedRowId);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  function renderDocxRunsHtml(runs, term) {
+    if (!Array.isArray(runs) || runs.length === 0) return "";
+    return runs
+      .map((r) => {
+        let h = highlightTermHtml(r.t || "", term);
+        if (r.code) h = `<code>${h}</code>`;
+        if (r.b) h = `<strong>${h}</strong>`;
+        if (r.i) h = `<em>${h}</em>`;
+        if (r.u) h = `<u>${h}</u>`;
+        if (r.s) h = `<s>${h}</s>`;
+        return h;
+      })
+      .join("");
+  }
+
+  function renderOriginalDocx(doc, orig, activeChunk) {
+    const viewport = $("#readerViewport");
+    viewport.classList.add("orig-flex-viewport");
+
+    const blocks = orig.blocks || [];
+    const term = state.highlightEntityName;
+    const termLower = (term || "").toLowerCase();
+    const secTitleLower = (activeChunk && activeChunk.section_title ? activeChunk.section_title : "")
+      .replace(/^#+\s*/, "")
+      .trim()
+      .toLowerCase();
+    const chunkTokens = extractChunkMatchTokens(activeChunk);
+
+    let firstMatchBlockId = null;
+
+    const blocksHtml = blocks
+      .map((b, idx) => {
+        const bid = `orig-docx-b-${idx}`;
+        const plainLower = String(b.text || "").toLowerCase();
+        let isHl = false;
+
+        if (secTitleLower && secTitleLower.length >= 3 && plainLower.includes(secTitleLower)) {
+          isHl = true;
+        } else if (chunkTokens.length > 0 && plainLower.length >= 8) {
+          for (const tk of chunkTokens) {
+            if (tk.length >= 10 && plainLower.includes(tk.slice(0, 48))) {
+              isHl = true;
+              break;
+            }
+          }
+        } else if (!activeChunk && termLower && termLower.length >= 2 && plainLower.includes(termLower)) {
+          isHl = true;
+        }
+
+        if (b.type === "table") {
+          const allCellsText = (b.rows || [])
+            .map((r) => r.map((c) => c.text || "").join(" "))
+            .join(" ")
+            .toLowerCase();
+          if (!isHl && termLower && termLower.length >= 2 && allCellsText.includes(termLower)) {
+            isHl = true;
+          }
+          if (isHl && !firstMatchBlockId) firstMatchBlockId = bid;
+          const rowsHtml = (b.rows || [])
+            .map(
+              (row) =>
+                `<tr>${row
+                  .map((cell) => {
+                    const attrs = [];
+                    if (cell.cs && cell.cs > 1) attrs.push(`colspan="${cell.cs}"`);
+                    if (cell.rs && cell.rs > 1) attrs.push(`rowspan="${cell.rs}"`);
+                    return `<td ${attrs.join(" ")}>${highlightTermHtml(cell.text || "", term) || "&nbsp;"}</td>`;
+                  })
+                  .join("")}</tr>`
+            )
+            .join("");
+          return `<div id="${bid}" class="orig-docx-table-wrap${isHl ? " orig-block-hl" : ""}"><table class="orig-docx-table"><tbody>${rowsHtml}</tbody></table></div>`;
+        }
+
+        if (b.type === "image") {
+          return `<img id="${bid}" class="orig-docx-img" src="${b.src}" alt="Embedded document image" />`;
+        }
+
+        if (isHl && !firstMatchBlockId) firstMatchBlockId = bid;
+        const inner = renderDocxRunsHtml(b.runs, term) || highlightTermHtml(b.text || "", term);
+        const hlCls = isHl ? " orig-block-hl" : "";
+
+        if (b.type === "heading") {
+          const lvl = Math.max(1, Math.min(6, Number(b.level || 1)));
+          return `<h${lvl} id="${bid}" class="${hlCls.trim()}">${inner}</h${lvl}>`;
+        }
+        if (b.type === "list_item") {
+          const bullet = b.list_kind === "number" ? "▸" : "•";
+          return `<div id="${bid}" class="orig-docx-list-item${hlCls}">${bullet} ${inner}</div>`;
+        }
+        return `<p id="${bid}" class="${hlCls.trim()}">${inner}</p>`;
+      })
+      .join("");
+
+    viewport.innerHTML = `
+      <div class="orig-toolbar">
+        <div class="orig-toolbar-group">
+          <span class="orig-toolbar-meta">${orig.converted_from ? `Original ${orig.converted_from.toUpperCase()} Document` : "Original Word Document (.docx)"} · ${blocks.length} block(s)</span>
+        </div>
+        <div class="orig-toolbar-group">
+          <a class="btn-secondary compact" href="/api/documents/${doc.id}/raw?download=1" target="_blank" rel="noopener">Download Original ↗</a>
+        </div>
+      </div>
+      <div class="orig-docx-scroll">
+        <div class="orig-docx-sheet">
+          ${blocksHtml || '<div class="empty-state" style="padding:30px">Document has no readable blocks.</div>'}
+        </div>
+      </div>
+    `;
+
+    if (firstMatchBlockId) {
+      const target = document.getElementById(firstMatchBlockId);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  function renderOriginalSlides(doc, orig, activeChunk) {
+    const viewport = $("#readerViewport");
+    viewport.classList.add("orig-flex-viewport");
+
+    const slides = orig.slides || [];
+    if (slides.length === 0) {
+      viewport.innerHTML = `<div class="empty-state">Presentation has no slides.</div>`;
+      return;
+    }
+
+    const total = slides.length;
+    const curSlide = Math.max(1, Math.min(total, state.origActiveSlideNum || 1));
+    state.origActiveSlideNum = curSlide;
+    const term = state.highlightEntityName;
+
+    const toRender =
+      state.origSlideMode === "single"
+        ? slides.filter((s) => s.number === curSlide)
+        : slides;
+
+    const slideOptions = slides
+      .map(
+        (s) =>
+          `<option value="${s.number}" ${s.number === curSlide ? "selected" : ""}>Slide ${s.number}${s.title ? `: ${escHtml(s.title.slice(0, 40))}` : ""}</option>`
+      )
+      .join("");
+
+    const cardsHtml = toRender
+      .map((s) => {
+        const isHl = s.number === curSlide && (activeChunk != null || state.origSlideMode === "single");
+        const itemsHtml = (s.items || [])
+          .map((item) => {
+            if (item.type === "text") {
+              return (item.paragraphs || [])
+                .map((p) => {
+                  const lvl = Math.min(4, Number(p.level || 0));
+                  const pad = lvl * 18;
+                  const bullet = lvl > 0 ? "• " : "";
+                  return `<div class="orig-slide-para" style="padding-left:${pad}px">${bullet}${highlightTermHtml(p.text, term)}</div>`;
+                })
+                .join("");
+            }
+            if (item.type === "table") {
+              const rowsHtml = (item.rows || [])
+                .map(
+                  (r) =>
+                    `<tr>${r.map((c) => `<td>${highlightTermHtml(c, term) || "&nbsp;"}</td>`).join("")}</tr>`
+                )
+                .join("");
+              return `<div class="orig-docx-table-wrap"><table class="orig-docx-table"><tbody>${rowsHtml}</tbody></table></div>`;
+            }
+            if (item.type === "chart") {
+              const rowsHtml = (item.rows || [])
+                .map(
+                  (r) =>
+                    `<tr>${r.map((c) => `<td>${highlightTermHtml(c, term) || "&nbsp;"}</td>`).join("")}</tr>`
+                )
+                .join("");
+              return `
+                <div class="orig-docx-table-wrap">
+                  ${item.title ? `<div class="orig-toolbar-meta" style="margin-bottom:6px">Chart: ${highlightTermHtml(item.title, term)}</div>` : ""}
+                  ${rowsHtml ? `<table class="orig-docx-table"><tbody>${rowsHtml}</tbody></table>` : ""}
+                </div>
+              `;
+            }
+            if (item.type === "image") {
+              return `<img class="orig-slide-img" src="${item.src}" alt="Slide ${s.number} image" />`;
+            }
+            return "";
+          })
+          .join("");
+
+        const notesHtml = s.notes
+          ? `<div class="orig-slide-notes"><strong>Speaker Notes</strong>${highlightTermHtml(s.notes, term)}</div>`
+          : "";
+
+        return `
+          <article class="orig-slide-card${isHl ? " hl-slide" : ""}" id="orig-slide-${s.number}">
+            <div class="orig-slide-header">
+              <span class="orig-slide-badge">Slide ${s.number} / ${total}</span>
+              <h3 class="orig-slide-title">${highlightTermHtml(s.title || `Slide ${s.number}`, term)}</h3>
+            </div>
+            <div class="orig-slide-body">
+              ${itemsHtml || '<div class="orig-toolbar-meta">(No text or image shapes on this slide)</div>'}
+            </div>
+            ${notesHtml}
+          </article>
+        `;
+      })
+      .join("");
+
+    viewport.innerHTML = `
+      <div class="orig-toolbar">
+        <div class="orig-toolbar-group">
+          <button id="origSlidePrevBtn" class="btn-secondary compact" ${curSlide <= 1 ? "disabled" : ""}>‹ Prev</button>
+          <select id="origSlideSelect" class="select-input" style="width:auto;max-width:260px;padding:4px 8px;font-size:11.5px">${slideOptions}</select>
+          <button id="origSlideNextBtn" class="btn-secondary compact" ${curSlide >= total ? "disabled" : ""}>Next ›</button>
+        </div>
+        <div class="orig-toolbar-group">
+          <div class="segmented compact" id="origSlideModeSeg">
+            <button class="seg-btn${state.origSlideMode === "all" ? " active" : ""}" data-smode="all">All Slides</button>
+            <button class="seg-btn${state.origSlideMode === "single" ? " active" : ""}" data-smode="single">Single Slide</button>
+          </div>
+          <a class="btn-secondary compact" href="/api/documents/${doc.id}/raw?download=1" target="_blank" rel="noopener">Download ↗</a>
+        </div>
+      </div>
+      <div class="orig-slides-scroll">
+        <div class="orig-slide-deck">${cardsHtml}</div>
+      </div>
+    `;
+
+    const jumpSlide = (num) => {
+      state.origActiveSlideNum = Math.max(1, Math.min(total, num));
+      renderOriginalSlides(doc, orig, activeChunk);
+    };
+
+    const prev = $("#origSlidePrevBtn");
+    const next = $("#origSlideNextBtn");
+    const sel = $("#origSlideSelect");
+    if (prev) prev.addEventListener("click", () => jumpSlide(state.origActiveSlideNum - 1));
+    if (next) next.addEventListener("click", () => jumpSlide(state.origActiveSlideNum + 1));
+    if (sel) sel.addEventListener("change", () => jumpSlide(Number(sel.value)));
+    viewport.querySelectorAll("#origSlideModeSeg .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.origSlideMode = b.dataset.smode;
+        renderOriginalSlides(doc, orig, activeChunk);
+      });
+    });
+
+    const target = document.getElementById(`orig-slide-${curSlide}`);
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function resolveOriginalTextLineRange(origLines, activeChunk) {
+    if (!activeChunk && state.highlightStartLine == null) return { start: null, end: null };
+
+    // 1. Try matching active chunk text directly inside original file lines (eliminates 1-line loc-marker drift)
+    if (activeChunk && activeChunk.content) {
+      const chunkLines = String(activeChunk.content)
+        .split("\n")
+        .filter((l) => !/^\s*<!--\s*doc_rag:loc\b/.test(l));
+      const firstNonEmpty = chunkLines.find((l) => l.trim().length > 0);
+      if (firstNonEmpty) {
+        const needle = firstNonEmpty.trim();
+        const hint = Math.max(0, (activeChunk.start_line || 2) - 2);
+        // Search near the hint first, then whole file
+        const searchOrder = [];
+        for (let d = 0; d <= 15; d++) {
+          if (hint + d < origLines.length) searchOrder.push(hint + d);
+          if (d > 0 && hint - d >= 0) searchOrder.push(hint - d);
+        }
+        for (const i of searchOrder) {
+          if (origLines[i].trim() === needle || origLines[i].includes(needle)) {
+            const span = Math.max(1, chunkLines.length);
+            return { start: i + 1, end: Math.min(origLines.length, i + span) };
+          }
+        }
+        for (let i = 0; i < origLines.length; i++) {
+          if (origLines[i].trim() === needle) {
+            const span = Math.max(1, chunkLines.length);
+            return { start: i + 1, end: Math.min(origLines.length, i + span) };
+          }
+        }
+      }
+    }
+
+    // 2. Fallback: subtract 1-line doc_rag:loc header offset if present
+    if (state.highlightStartLine != null) {
+      const s = Math.max(1, state.highlightStartLine - 1);
+      const e = Math.max(s, (state.highlightEndLine || state.highlightStartLine) - 1);
+      return { start: s, end: Math.min(origLines.length, e) };
+    }
+    return { start: null, end: null };
+  }
+
+  function renderOriginalText(doc, orig, activeChunk) {
+    const viewport = $("#readerViewport");
+    viewport.classList.add("orig-flex-viewport");
+
+    const text = orig.text || "";
+    const term = state.highlightEntityName;
+    const isMd = !!orig.is_markdown;
+    const isCsv = !!orig.is_csv && Array.isArray(orig.csv_rows);
+
+    let subToggleHtml = "";
+    if (isMd) {
+      const cur = state.origTextSubMode === "preview" ? "preview" : "lines";
+      subToggleHtml = `
+        <div class="segmented compact" id="origTextModeSeg">
+          <button class="seg-btn${cur === "lines" ? " active" : ""}" data-tmode="lines">Original Lines</button>
+          <button class="seg-btn${cur === "preview" ? " active" : ""}" data-tmode="preview">Markdown Preview</button>
+        </div>
+      `;
+    } else if (isCsv) {
+      const cur = state.origTextSubMode === "raw" ? "raw" : "table";
+      subToggleHtml = `
+        <div class="segmented compact" id="origTextModeSeg">
+          <button class="seg-btn${cur === "table" ? " active" : ""}" data-tmode="table">Table View</button>
+          <button class="seg-btn${cur === "raw" ? " active" : ""}" data-tmode="raw">Raw Lines</button>
+        </div>
+      `;
+    }
+
+    const noticeHtml = orig.truncated
+      ? `<div class="orig-notice-bar">Large file truncated to first 4 MB for fast preview. Use <strong>Open Raw ↗</strong> for the complete file.</div>`
+      : "";
+
+    let bodyHtml = "";
+    let scrollTargetId = null;
+
+    if (isCsv && state.origTextSubMode !== "raw") {
+      const rows = orig.csv_rows || [];
+      const head = rows[0] || [];
+      const colHeaders = head.map((h) => `<th>${highlightTermHtml(h, term)}</th>`).join("");
+      const bodyRows = rows
+        .slice(1)
+        .map((r, i) => {
+          const rowText = r.join(" ").toLowerCase();
+          const isHl = term && term.length >= 2 && rowText.includes(term.toLowerCase());
+          const rid = `orig-csv-r-${i + 2}`;
+          if (isHl && !scrollTargetId) scrollTargetId = rid;
+          return `<tr id="${rid}" class="${isHl ? "orig-row-hl" : ""}"><td class="orig-row-num">${i + 2}</td>${r.map((c) => `<td>${highlightTermHtml(c, term) || "&nbsp;"}</td>`).join("")}</tr>`;
+        })
+        .join("");
+      bodyHtml = `
+        <div class="orig-xlsx-scroll">
+          <table class="orig-xlsx-table">
+            <thead><tr><th class="orig-row-num">1</th>${colHeaders}</tr></thead>
+            <tbody>${bodyRows}</tbody>
+          </table>
+        </div>
+      `;
+    } else if (isMd && state.origTextSubMode === "preview") {
+      bodyHtml = `<div class="orig-scroll-body"><div class="md-reader">${renderMiniMarkdown(text, term)}</div></div>`;
+    } else {
+      const lines = text.split("\n");
+      const { start: hlStart, end: hlEnd } = resolveOriginalTextLineRange(lines, activeChunk);
+      const rows = [];
+      for (let i = 0; i < lines.length; i++) {
+        const ln = i + 1;
+        const inHl = hlStart != null && ln >= hlStart && ln <= hlEnd;
+        const isStart = hlStart != null && ln === hlStart;
+        const cls = `src-line${inHl ? " hl-chunk" : ""}${isStart ? " hl-chunk-start" : ""}`;
+        rows.push(
+          `<div class="${cls}" id="orig-line-${ln}"><span class="src-ln">${ln}</span><span class="src-txt">${highlightTermHtml(lines[i], term) || "&nbsp;"}</span></div>`
+        );
+      }
+      if (hlStart != null) scrollTargetId = `orig-line-${Math.max(1, hlStart - 2)}`;
+      bodyHtml = `<div class="orig-scroll-body"><div class="source-lines">${rows.join("")}</div></div>`;
+    }
+
+    viewport.innerHTML = `
+      <div class="orig-toolbar">
+        <div class="orig-toolbar-group">
+          <span class="orig-toolbar-meta">Original File (${escHtml(orig.file_ext || "plain text")}) · ${orig.total_lines || 0} lines</span>
+        </div>
+        <div class="orig-toolbar-group">
+          ${subToggleHtml}
+          <a class="btn-secondary compact" href="/api/documents/${doc.id}/raw" target="_blank" rel="noopener">Raw File ↗</a>
+        </div>
+      </div>
+      ${noticeHtml}
+      ${bodyHtml}
+    `;
+
+    viewport.querySelectorAll("#origTextModeSeg .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.origTextSubMode = b.dataset.tmode;
+        renderOriginalText(doc, orig, activeChunk);
+      });
+    });
+
+    if (scrollTargetId) {
+      const target = document.getElementById(scrollTargetId);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  function renderOriginalImage(doc, orig) {
+    const viewport = $("#readerViewport");
+    viewport.classList.add("orig-flex-viewport");
+    const actual = !!state.origImageActualSize;
+    viewport.innerHTML = `
+      <div class="orig-toolbar">
+        <div class="orig-toolbar-group">
+          <span class="orig-toolbar-meta">Original Image (${escHtml(orig.file_ext || "")})</span>
+        </div>
+        <div class="orig-toolbar-group">
+          <button id="origImgZoomBtn" class="btn-secondary compact">${actual ? "Fit to Viewport" : "Actual Size (100%)"}</button>
+          <a class="btn-secondary compact" href="${orig.raw_url}" target="_blank" rel="noopener">Open in New Tab ↗</a>
+        </div>
+      </div>
+      <div class="orig-image-scroll">
+        <img class="orig-image-preview${actual ? " actual-size" : ""}" src="${orig.raw_url}" alt="${escHtml(doc.file_name)}" />
+      </div>
+    `;
+    const btn = $("#origImgZoomBtn");
+    if (btn) {
+      btn.addEventListener("click", () => {
+        state.origImageActualSize = !state.origImageActualSize;
+        renderOriginalImage(doc, orig);
+      });
+    }
+  }
+
+  // ==================== CONVERTED MARKDOWN VIEWER (OPTIONAL TAB) ====================
+  function renderConvertedContent(data) {
+    const viewport = $("#readerViewport");
+    viewport.classList.add("orig-flex-viewport");
+    const sub = state.convertedSubMode === "markdown" ? "markdown" : "source";
+
+    const toolbarHtml = `
+      <div class="orig-toolbar">
+        <div class="orig-toolbar-group">
+          <span class="orig-toolbar-meta">Converted RAG Index View (${escHtml(data.content_source || "temp_md")})</span>
+        </div>
+        <div class="orig-toolbar-group">
+          <div class="segmented compact" id="convSubModeSeg">
+            <button class="seg-btn${sub === "source" ? " active" : ""}" data-cmode="source">Source Lines</button>
+            <button class="seg-btn${sub === "markdown" ? " active" : ""}" data-cmode="markdown">Rendered Chunks</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    let bodyHtml = "";
+    let scrollTargetId = null;
+
+    if (sub === "markdown") {
+      const term = state.highlightEntityName;
+      if (data.chunks && data.chunks.length > 0) {
+        const blocks = data.chunks.map((ch) => {
+          const isHl =
+            ch.chunk_id === state.highlightChunkId ||
+            (state.highlightStartLine != null &&
+              ch.start_line <= state.highlightStartLine &&
+              ch.end_line >= state.highlightStartLine);
+          if (isHl && !scrollTargetId) scrollTargetId = `md-chunk-${ch.chunk_id}`;
+          return `
+            <div class="md-chunk-block${isHl ? " hl-chunk" : ""}" id="md-chunk-${ch.chunk_id}">
+              <div class="md-chunk-tag">
+                <span>${escHtml(ch.position_label)}</span>
+                <span>Chunk #${ch.chunk_index + 1}</span>
+              </div>
+              ${renderMiniMarkdown(ch.content, term)}
+            </div>
+          `;
+        });
+        bodyHtml = `<div class="orig-scroll-body"><div class="md-reader">${blocks.join("")}</div></div>`;
+      } else {
+        bodyHtml = `<div class="orig-scroll-body"><div class="md-reader">${renderMiniMarkdown(data.content, term)}</div></div>`;
+      }
+    } else {
+      const lines = (data.content || "").split("\n");
+      const hlStart = state.highlightStartLine;
+      const hlEnd = state.highlightEndLine || hlStart;
+      const term = state.highlightEntityName;
+      const rows = [];
+      for (let i = 0; i < lines.length; i++) {
+        const ln = i + 1;
+        const inHl = hlStart != null && ln >= hlStart && ln <= hlEnd;
+        const isStart = hlStart != null && ln === hlStart;
+        const cls = `src-line${inHl ? " hl-chunk" : ""}${isStart ? " hl-chunk-start" : ""}`;
+        rows.push(
+          `<div class="${cls}" id="src-line-${ln}"><span class="src-ln">${ln}</span><span class="src-txt">${highlightTermHtml(lines[i], term) || "&nbsp;"}</span></div>`
+        );
+      }
+      if (hlStart != null) scrollTargetId = `src-line-${Math.max(1, hlStart - 2)}`;
+      bodyHtml = `<div class="orig-scroll-body"><div class="source-lines">${rows.join("")}</div></div>`;
+    }
+
+    viewport.innerHTML = `${toolbarHtml}${bodyHtml}`;
+
+    viewport.querySelectorAll("#convSubModeSeg .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.convertedSubMode = b.dataset.cmode;
+        renderConvertedContent(data);
+      });
+    });
+
+    if (scrollTargetId) {
+      const target = document.getElementById(scrollTargetId);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   }
 
   function highlightTermHtml(rawText, term) {
@@ -1636,34 +2551,6 @@
       return safe.replace(re, '<mark class="entity-mark">$1</mark>');
     } catch (_) {
       return safe;
-    }
-  }
-
-  function renderSourceLinesContent(data) {
-    const viewport = $("#readerViewport");
-    const lines = (data.content || "").split("\n");
-    const hlStart = state.highlightStartLine;
-    const hlEnd = state.highlightEndLine || hlStart;
-    const term = state.highlightEntityName;
-
-    const rows = [];
-    for (let i = 0; i < lines.length; i++) {
-      const ln = i + 1;
-      const inHl = hlStart != null && ln >= hlStart && ln <= hlEnd;
-      const isStart = hlStart != null && ln === hlStart;
-      const cls = `src-line${inHl ? " hl-chunk" : ""}${isStart ? " hl-chunk-start" : ""}`;
-      rows.push(
-        `<div class="${cls}" id="src-line-${ln}"><span class="src-ln">${ln}</span><span class="src-txt">${highlightTermHtml(lines[i], term) || "&nbsp;"}</span></div>`
-      );
-    }
-
-    viewport.innerHTML = `<div class="source-lines">${rows.join("")}</div>`;
-
-    if (hlStart != null) {
-      const target = document.getElementById(`src-line-${Math.max(1, hlStart - 2)}`);
-      if (target) {
-        target.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
     }
   }
 
@@ -1744,37 +2631,6 @@
     return out.join("\n");
   }
 
-  function renderMarkdownContent(data) {
-    const viewport = $("#readerViewport");
-    const term = state.highlightEntityName;
-
-    if (data.chunks && data.chunks.length > 0) {
-      const blocks = data.chunks.map((ch) => {
-        const isHl =
-          ch.chunk_id === state.highlightChunkId ||
-          (state.highlightStartLine != null &&
-            ch.start_line <= state.highlightStartLine &&
-            ch.end_line >= state.highlightStartLine);
-        return `
-          <div class="md-chunk-block${isHl ? " hl-chunk" : ""}" id="md-chunk-${ch.chunk_id}">
-            <div class="md-chunk-tag">
-              <span>${escHtml(ch.position_label)}</span>
-              <span>Chunk #${ch.chunk_index + 1}</span>
-            </div>
-            ${renderMiniMarkdown(ch.content, term)}
-          </div>
-        `;
-      });
-      viewport.innerHTML = `<div class="md-reader">${blocks.join("")}</div>`;
-      if (state.highlightChunkId != null) {
-        const el = document.getElementById(`md-chunk-${state.highlightChunkId}`);
-        if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-    } else {
-      viewport.innerHTML = `<div class="md-reader">${renderMiniMarkdown(data.content, term)}</div>`;
-    }
-  }
-
   function renderDocContextRightbar(data) {
     const box = $("#docContextList");
     if (state.readerRightTab === "entities") {
@@ -1812,6 +2668,7 @@
           state.highlightChunkId = cid;
           state.highlightStartLine = ch ? ch.start_line : Number(row.dataset.firstLine || 1);
           state.highlightEndLine = ch ? ch.end_line : state.highlightStartLine;
+          if (ch) syncOriginalLocationFromChunk(ch);
           renderActiveDocument();
         });
       });
@@ -1843,22 +2700,29 @@
           state.highlightStartLine = ch.start_line;
           state.highlightEndLine = ch.end_line;
           state.highlightEntityName = card.dataset.relSrc;
+          syncOriginalLocationFromChunk(ch);
           renderActiveDocument();
         });
       });
     } else {
       box.innerHTML = data.chunks
         .map(
-          (ch) => `
+          (ch) => {
+            const locBadge =
+              ch.page_or_sheet && ch.page_or_sheet !== "Document"
+                ? ch.page_or_sheet
+                : `L${ch.start_line}-${ch.end_line}`;
+            return `
           <div class="occ-card" style="cursor:pointer" data-ch-jump="${ch.chunk_id}">
             <div class="occ-top">
               <span class="occ-file">Chunk #${ch.chunk_index + 1}</span>
-              <span class="muted-count">L${ch.start_line}-${ch.end_line}</span>
+              <span class="muted-count">${escHtml(locBadge)}</span>
             </div>
             <div class="occ-pos">${escHtml(ch.section_title || ch.page_or_sheet || ch.position_label)}</div>
             <div class="occ-excerpt">${escHtml(ch.content.slice(0, 140))}</div>
           </div>
-        `
+        `;
+          }
         )
         .join("");
       box.querySelectorAll("[data-ch-jump]").forEach((card) => {
@@ -1869,6 +2733,7 @@
           state.highlightChunkId = cid;
           state.highlightStartLine = ch.start_line;
           state.highlightEndLine = ch.end_line;
+          syncOriginalLocationFromChunk(ch);
           renderActiveDocument();
         });
       });
@@ -2333,10 +3198,7 @@
     $("#docTreeFilter").addEventListener("input", (e) => renderDocTree(e.target.value));
     $$("#readerModeSeg .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        $$("#readerModeSeg .seg-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        state.readerMode = btn.dataset.rmode;
-        renderActiveDocument();
+        switchReaderMode(btn.dataset.rmode);
       });
     });
 

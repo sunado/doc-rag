@@ -15,6 +15,7 @@ from doc_rag.config import AppConfig
 from doc_rag.kg.store import KnowledgeGraphStore
 from doc_rag.llm.client import EmbeddingClient, LLMClient
 from doc_rag.search.hybrid import HybridSearchEngine
+from doc_rag.viewer.original_reader import read_original_document
 
 _TEXT_LIKE_EXTS = {
     ".md",
@@ -718,8 +719,9 @@ class GraphDataService:
             "depths": {f"e:{nid}": d for nid, d in visited.items()},
         }
 
-    def get_document_content(self, doc_id: int) -> dict[str, Any] | None:
-        """Load full readable file content + chunk spans + linked entities for the Lens file reader."""
+    def _load_document_graph_rows(
+        self, doc_id: int
+    ) -> tuple[sqlite3.Row, list[sqlite3.Row], list[sqlite3.Row], list[sqlite3.Row]] | None:
         with self._connect() as conn:
             doc = conn.execute(
                 """
@@ -772,77 +774,48 @@ class GraphDataService:
                 """,
                 (doc_id,),
             ).fetchall()
+        return doc, chunk_rows, ent_rows, rel_rows
 
+    @staticmethod
+    def _format_doc_graph_context(
+        doc: sqlite3.Row,
+        chunk_rows: list[sqlite3.Row],
+        ent_rows: list[sqlite3.Row],
+        rel_rows: list[sqlite3.Row],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         temp_md_path = Path(str(doc["temp_md_path"])) if doc["temp_md_path"] else None
         source_path = Path(str(doc["file_path"]))
         file_ext = str(doc["file_ext"] or "").lower()
 
-        content = ""
-        content_source = "chunks_reconstructed"
-        line_map_exact = False
+        doc_meta = {
+            "id": int(doc["id"]),
+            "node_id": f"d:{int(doc['id'])}",
+            "file_name": str(doc["file_name"]),
+            "file_path": str(doc["file_path"]),
+            "file_ext": file_ext,
+            "file_hash": str(doc["file_hash"]),
+            "file_size": int(doc["file_size"]),
+            "temp_md_path": str(doc["temp_md_path"]),
+            "indexed_at": str(doc["indexed_at"]),
+            "source_exists": source_path.is_file(),
+            "temp_md_exists": bool(temp_md_path and temp_md_path.is_file()),
+        }
 
-        if temp_md_path is not None and temp_md_path.is_file():
-            try:
-                content = temp_md_path.read_text(encoding="utf-8", errors="replace")
-                content_source = "temp_md"
-                line_map_exact = True
-            except OSError:
-                content = ""
-
-        if not content and source_path.is_file() and file_ext in _TEXT_LIKE_EXTS:
-            try:
-                content = source_path.read_text(encoding="utf-8", errors="replace")
-                content_source = "source_file"
-                line_map_exact = True
-            except OSError:
-                content = ""
-
-        chunks_out: list[dict[str, Any]] = []
-        if not content and chunk_rows:
-            # Reconstruct readable content directly from DB chunks while recalculating exact line ranges
-            rebuilt_parts: list[str] = []
-            cur_line = 1
-            for r in chunk_rows:
-                text = str(r["content"])
-                line_cnt = text.count("\n") + 1
-                start_l = cur_line
-                end_l = cur_line + line_cnt - 1
-                rebuilt_parts.append(text)
-                cur_line = end_l + 2  # separated by blank line
-                chunks_out.append(
-                    {
-                        "chunk_id": int(r["id"]),
-                        "chunk_index": int(r["chunk_index"]),
-                        "section_title": str(r["section_title"] or ""),
-                        "page_or_sheet": str(r["page_or_sheet"] or ""),
-                        "start_line": start_l,
-                        "end_line": end_l,
-                        "orig_start_line": int(r["start_line"]),
-                        "orig_end_line": int(r["end_line"]),
-                        "char_start": int(r["char_start"]),
-                        "char_end": int(r["char_end"]),
-                        "position_label": str(r["position_label"]),
-                        "content": text,
-                    }
-                )
-            content = "\n\n".join(rebuilt_parts)
-            content_source = "chunks_reconstructed"
-        else:
-            for r in chunk_rows:
-                chunks_out.append(
-                    {
-                        "chunk_id": int(r["id"]),
-                        "chunk_index": int(r["chunk_index"]),
-                        "section_title": str(r["section_title"] or ""),
-                        "page_or_sheet": str(r["page_or_sheet"] or ""),
-                        "start_line": int(r["start_line"]),
-                        "end_line": int(r["end_line"]),
-                        "char_start": int(r["char_start"]),
-                        "char_end": int(r["char_end"]),
-                        "position_label": str(r["position_label"]),
-                        "content": str(r["content"]),
-                    }
-                )
+        chunks_out = [
+            {
+                "chunk_id": int(r["id"]),
+                "chunk_index": int(r["chunk_index"]),
+                "section_title": str(r["section_title"] or ""),
+                "page_or_sheet": str(r["page_or_sheet"] or ""),
+                "start_line": int(r["start_line"]),
+                "end_line": int(r["end_line"]),
+                "char_start": int(r["char_start"]),
+                "char_end": int(r["char_end"]),
+                "position_label": str(r["position_label"]),
+                "content": str(r["content"]),
+            }
+            for r in chunk_rows
+        ]
 
         entities_out = [
             {
@@ -871,21 +844,109 @@ class GraphDataService:
             }
             for r in rel_rows
         ]
+        return doc_meta, chunks_out, entities_out, relations_out
+
+    def get_document_original(self, doc_id: int) -> dict[str, Any] | None:
+        """Load original source file content directly from disk (without loading `.temp` Markdown)."""
+        loaded = self._load_document_graph_rows(doc_id)
+        if loaded is None:
+            return None
+        doc, chunk_rows, ent_rows, rel_rows = loaded
+        doc_meta, chunks_out, entities_out, relations_out = self._format_doc_graph_context(
+            doc, chunk_rows, ent_rows, rel_rows
+        )
+        source_path = Path(str(doc["file_path"]))
+        original_payload = read_original_document(source_path, doc_id=doc_id)
+        return {
+            "document": doc_meta,
+            "original": original_payload,
+            "chunks": chunks_out,
+            "entities": entities_out,
+            "relations": relations_out,
+        }
+
+    def get_document_content(
+        self, doc_id: int, *, include_content: bool = True
+    ) -> dict[str, Any] | None:
+        """Load converted Markdown / fallback content + chunk spans + linked entities for the Lens file reader."""
+        loaded = self._load_document_graph_rows(doc_id)
+        if loaded is None:
+            return None
+        doc, chunk_rows, ent_rows, rel_rows = loaded
+        doc_meta, chunks_out, entities_out, relations_out = self._format_doc_graph_context(
+            doc, chunk_rows, ent_rows, rel_rows
+        )
+
+        if not include_content:
+            return {
+                "document": doc_meta,
+                "content": "",
+                "content_source": "metadata_only",
+                "line_map_exact": False,
+                "total_lines": 0,
+                "chunks": chunks_out,
+                "entities": entities_out,
+                "relations": relations_out,
+            }
+
+        temp_md_path = Path(str(doc["temp_md_path"])) if doc["temp_md_path"] else None
+        source_path = Path(str(doc["file_path"]))
+        file_ext = str(doc["file_ext"] or "").lower()
+
+        content = ""
+        content_source = "chunks_reconstructed"
+        line_map_exact = False
+
+        if temp_md_path is not None and temp_md_path.is_file():
+            try:
+                content = temp_md_path.read_text(encoding="utf-8", errors="replace")
+                content_source = "temp_md"
+                line_map_exact = True
+            except OSError:
+                content = ""
+
+        if not content and source_path.is_file() and file_ext in _TEXT_LIKE_EXTS:
+            try:
+                content = source_path.read_text(encoding="utf-8", errors="replace")
+                content_source = "source_file"
+                line_map_exact = True
+            except OSError:
+                content = ""
+
+        if not content and chunk_rows:
+            # Reconstruct readable content directly from DB chunks while recalculating exact line ranges
+            rebuilt_parts: list[str] = []
+            rebuilt_chunks: list[dict[str, Any]] = []
+            cur_line = 1
+            for r in chunk_rows:
+                text = str(r["content"])
+                line_cnt = text.count("\n") + 1
+                start_l = cur_line
+                end_l = cur_line + line_cnt - 1
+                rebuilt_parts.append(text)
+                cur_line = end_l + 2  # separated by blank line
+                rebuilt_chunks.append(
+                    {
+                        "chunk_id": int(r["id"]),
+                        "chunk_index": int(r["chunk_index"]),
+                        "section_title": str(r["section_title"] or ""),
+                        "page_or_sheet": str(r["page_or_sheet"] or ""),
+                        "start_line": start_l,
+                        "end_line": end_l,
+                        "orig_start_line": int(r["start_line"]),
+                        "orig_end_line": int(r["end_line"]),
+                        "char_start": int(r["char_start"]),
+                        "char_end": int(r["char_end"]),
+                        "position_label": str(r["position_label"]),
+                        "content": text,
+                    }
+                )
+            content = "\n\n".join(rebuilt_parts)
+            content_source = "chunks_reconstructed"
+            chunks_out = rebuilt_chunks
 
         return {
-            "document": {
-                "id": int(doc["id"]),
-                "node_id": f"d:{int(doc['id'])}",
-                "file_name": str(doc["file_name"]),
-                "file_path": str(doc["file_path"]),
-                "file_ext": file_ext,
-                "file_hash": str(doc["file_hash"]),
-                "file_size": int(doc["file_size"]),
-                "temp_md_path": str(doc["temp_md_path"]),
-                "indexed_at": str(doc["indexed_at"]),
-                "source_exists": source_path.is_file(),
-                "temp_md_exists": bool(temp_md_path and temp_md_path.is_file()),
-            },
+            "document": doc_meta,
             "content": content,
             "content_source": content_source,
             "line_map_exact": line_map_exact,

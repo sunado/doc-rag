@@ -8,6 +8,7 @@ import time
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import uvicorn
 from starlette.applications import Starlette
@@ -24,16 +25,36 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 _INLINE_MEDIA_TYPES = {
     ".pdf": "application/pdf",
     ".md": "text/plain; charset=utf-8",
+    ".markdown": "text/plain; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",
     ".csv": "text/plain; charset=utf-8",
+    ".tsv": "text/plain; charset=utf-8",
     ".json": "application/json; charset=utf-8",
+    ".yaml": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8",
+    ".toml": "text/plain; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
     ".gif": "image/gif",
+    ".bmp": "image/bmp",
     ".svg": "image/svg+xml",
 }
+
+
+def _build_content_disposition(disposition: str, file_name: str) -> str:
+    """Build RFC 5987 safe Content-Disposition supporting Unicode filenames."""
+    ascii_fallback = (
+        file_name.encode("ascii", "ignore").decode("ascii").replace('"', "").replace("\\", "").strip()
+        or "document"
+    )
+    utf8_quoted = quote(file_name, safe="")
+    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_quoted}'
 
 
 def _parse_int_param(value: str | None, default: int | None = None) -> int | None:
@@ -109,9 +130,19 @@ def create_viewer_app(
         docs = service.list_documents()
         return JSONResponse({"count": len(docs), "documents": docs})
 
+    async def api_document_original(request: Request) -> JSONResponse:
+        doc_id = int(request.path_params["doc_id"])
+        data = service.get_document_original(doc_id)
+        if data is None:
+            return JSONResponse({"error": f"Document {doc_id} not found"}, status_code=404)
+        return JSONResponse(data)
+
     async def api_document_content(request: Request) -> JSONResponse:
         doc_id = int(request.path_params["doc_id"])
-        data = service.get_document_content(doc_id)
+        include_content = _parse_bool_param(
+            request.query_params.get("include_content"), default=True
+        )
+        data = service.get_document_content(doc_id, include_content=include_content)
         if data is None:
             return JSONResponse({"error": f"Document {doc_id} not found"}, status_code=404)
         return JSONResponse(data)
@@ -132,7 +163,7 @@ def create_viewer_app(
         return FileResponse(
             path=str(file_path),
             media_type=media_type,
-            headers={"Content-Disposition": f'{disposition}; filename="{file_name}"'},
+            headers={"Content-Disposition": _build_content_disposition(disposition, file_name)},
         )
 
     async def api_chunk_detail(request: Request) -> JSONResponse:
@@ -168,6 +199,7 @@ def create_viewer_app(
         Route("/api/entities/{entity_id:int}", api_entity_detail, methods=["GET"]),
         Route("/api/entities/{entity_id:int}/expand", api_entity_expand, methods=["GET"]),
         Route("/api/documents", api_documents, methods=["GET"]),
+        Route("/api/documents/{doc_id:int}/original", api_document_original, methods=["GET"]),
         Route("/api/documents/{doc_id:int}/content", api_document_content, methods=["GET"]),
         Route("/api/documents/{doc_id:int}/raw", api_document_raw, methods=["GET"]),
         Route("/api/chunks/{chunk_id:int}", api_chunk_detail, methods=["GET"]),

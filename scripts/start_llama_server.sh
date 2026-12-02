@@ -55,7 +55,7 @@ done
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-9992}"
 EMBED_PORT="${EMBED_PORT:-9993}"
-START_EMBEDDING="${START_EMBEDDING:-1}"
+START_EMBEDDING="${START_EMBEDDING:-0}"
 REASONING="${REASONING:-off}"
 
 if [ "$MODE" = "cuda" ] || [ "$MODE" = "vulkan" ]; then
@@ -68,8 +68,8 @@ if [ "$MODE" = "cuda" ] || [ "$MODE" = "vulkan" ]; then
 else
   PARALLEL="${PARALLEL:-1}"
   CTX_SIZE="${CTX_SIZE:-8192}"
-  CACHE_TYPE_K="${CACHE_TYPE_K:-q4_0}"
-  CACHE_TYPE_V="${CACHE_TYPE_V:-q4_0}"
+  CACHE_TYPE_K="${CACHE_TYPE_K:-q8_0}"
+  CACHE_TYPE_V="${CACHE_TYPE_V:-q8_0}"
   EMBED_PARALLEL="${EMBED_PARALLEL:-2}"
   EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-4096}"
 fi
@@ -77,8 +77,8 @@ EMBED_UBATCH="${EMBED_UBATCH:-2048}"
 FLASH_ATTN="${FLASH_ATTN:-on}"
 CUDA_VERSION="${CUDA_VERSION:-13}"
 MODEL_DIR="${MODEL_DIR:-$PROJECT_ROOT/models}"
-MODEL_REPO="${MODEL_REPO:-openbmb/MiniCPM5-2B-GGUF}"
-MODEL_FILE="${MODEL_FILE:-MiniCPM5-2B-Q4_K_M.gguf}"
+MODEL_REPO="${MODEL_REPO:-LiquidAI/LFM2.5-1.2B-Instruct-GGUF}"
+MODEL_FILE="${MODEL_FILE:-LFM2.5-1.2B-Instruct-Q4_K_M.gguf}"
 EMBED_MODEL_REPO="${EMBED_MODEL_REPO:-mykor/harrier-oss-v1-270m-GGUF}"
 EMBED_MODEL_FILE="${EMBED_MODEL_FILE:-harrier-oss-v1-270M-Q8_0.gguf}"
 # Auto-select pooling by embedding architecture (override with EMBED_POOLING=last|cls|mean)

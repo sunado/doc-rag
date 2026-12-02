@@ -26,8 +26,8 @@ class LLMConfig(BaseModel):
     backend: Literal["llama-server", "llama-cpp-python"] = "llama-server"
     base_url: str = "http://127.0.0.1:9992/v1"
     api_key: str = "not-needed"
-    model: str = "MiniCPM5-2B-Q4_K_M"
-    model_path: str = "models/MiniCPM5-2B-Q4_K_M.gguf"
+    model: str = "LFM2.5-1.2B-Instruct-Q4_K_M"
+    model_path: str = "models/LFM2.5-1.2B-Instruct-Q4_K_M.gguf"
     device: Literal["cpu", "cuda"] = "cpu"
     n_gpu_layers: int = 0
     context_size: int = 8192
@@ -60,21 +60,21 @@ class LLMConfig(BaseModel):
     def effective_cache_type_k(self) -> str:
         if self.cache_type_k.strip():
             return self.cache_type_k.strip()
-        return "q8_0" if self.device == "cuda" else "q4_0"
+        return "q8_0"
 
     def effective_cache_type_v(self) -> str:
         if self.cache_type_v.strip():
             return self.cache_type_v.strip()
-        return "q8_0" if self.device == "cuda" else "q4_0"
+        return "q8_0"
 
 
 class EmbeddingConfig(BaseModel):
-    provider: Literal["fastembed", "llama-server", "sentence-transformers", "hash"] = "llama-server"
+    provider: Literal["fastembed", "llama-server", "sentence-transformers", "hash"] = "sentence-transformers"
     base_url: str = "http://127.0.0.1:9993/v1"
     api_key: str = "not-needed"
     model: str = "harrier-oss-v1-270m"
     fastembed_model: str = "nomic-ai/nomic-embed-text-v1.5-Q"
-    sentence_transformers_model: str = "BAAI/bge-base-en-v1.5"
+    sentence_transformers_model: str = "microsoft/harrier-oss-v1-270m"
     cache_dir: str = "models/embeddings"
     dimension: int = 640
     fallback_to_fastembed: bool = True
@@ -311,6 +311,7 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_EMBEDDING_BASE_URL": ("embedding", "base_url"),
         "DOC_RAG_EMBEDDING_MODEL": ("embedding", "model"),
         "DOC_RAG_FASTEMBED_MODEL": ("embedding", "fastembed_model"),
+        "DOC_RAG_SENTENCE_TRANSFORMERS_MODEL": ("embedding", "sentence_transformers_model"),
         "DOC_RAG_EMBEDDING_CACHE_DIR": ("embedding", "cache_dir"),
         "DOC_RAG_OCR_ENGINE": ("ocr", "engine"),
         "DOC_RAG_OCR_DEVICE": ("ocr", "device"),

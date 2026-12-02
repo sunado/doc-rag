@@ -20,15 +20,15 @@ backend = "llama-server"
 base_url = "http://127.0.0.1:9992/v1"
 api_key = "not-needed"
 # Model name (for llama-server) or GGUF path (for llama-cpp-python / auto-start)
-model = "MiniCPM5-2B-Q4_K_M"
-model_path = "models/MiniCPM5-2B-Q4_K_M.gguf"
+model = "LFM2.5-1.2B-Instruct-Q4_K_M"
+model_path = "models/LFM2.5-1.2B-Instruct-Q4_K_M.gguf"
 # Hardware: "cpu" (n_gpu_layers = 0) or "cuda" (n_gpu_layers = 99)
 device = "cpu"
 n_gpu_layers = 0
 context_size = 8192
-# KV cache quantization for auto-started llama-server (empty = auto: q8_0 on cuda/GPU, q4_0 on cpu)
-cache_type_k = ""
-cache_type_v = ""
+# KV cache quantization for auto-started llama-server (empty = auto: q8_0 on CPU and CUDA with Flash Attention)
+cache_type_k = "q8_0"
+cache_type_v = "q8_0"
 temperature = 0.2
 # Important for MiniCPM5 on llama.cpp to avoid repetition loops
 min_p = 0.0
@@ -42,16 +42,16 @@ llama_server_bin = "llama-server"
 
 [embedding]
 # Provider:
-# - "llama-server" (default): dedicated embedding llama-server on port 9993 (started by scripts/start_llama_server.sh with microsoft/harrier-oss-v1-270m, 94+ langs incl. EN & JA, 640d, 32K context, --pooling last)
+# - "sentence-transformers" (default): local in-process PyTorch/HuggingFace embeddings (no llama.cpp server required; microsoft/harrier-oss-v1-270m, 94+ langs incl. EN & JA, 640d, 32K context)
+# - "llama-server": dedicated embedding llama-server on port 9993 (with --pooling last)
 # - "fastembed": local ONNX semantic embeddings fallback (nomic-embed-text-v1.5-Q, 768d; or google/embeddinggemma-300m for multilingual)
-# - "sentence-transformers": optional PyTorch/HuggingFace local embeddings
 # - "hash": zero-dependency local feature-hashing fallback (useful for offline smoke tests)
-provider = "llama-server"
+provider = "sentence-transformers"
 base_url = "http://127.0.0.1:9993/v1"
 api_key = "not-needed"
 model = "harrier-oss-v1-270m"
 fastembed_model = "nomic-ai/nomic-embed-text-v1.5-Q"
-sentence_transformers_model = "BAAI/bge-base-en-v1.5"
+sentence_transformers_model = "microsoft/harrier-oss-v1-270m"
 cache_dir = "models/embeddings"
 # Vector dimension (640d for harrier-oss-v1-270m; auto-probed on fresh DB creation)
 dimension = 640

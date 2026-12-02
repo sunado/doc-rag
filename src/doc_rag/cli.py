@@ -1000,23 +1000,26 @@ hash_file = ".data/hashes.json"
 [llm]
 backend = "llama-server"
 base_url = "http://127.0.0.1:9992/v1"
-model = "MiniCPM5-2B-Q4_K_M"
-model_path = "models/MiniCPM5-2B-Q4_K_M.gguf"
+model = "LFM2.5-1.2B-Instruct-Q4_K_M"
+model_path = "models/LFM2.5-1.2B-Instruct-Q4_K_M.gguf"
 device = "{device}"
 n_gpu_layers = {ngl}
 context_size = 8192
+cache_type_k = "q8_0"
+cache_type_v = "q8_0"
 temperature = 0.2
 min_p = 0.0
 enable_thinking = false
 max_tokens = 2048
 
 [embedding]
-provider = "llama-server"
+provider = "sentence-transformers"
 base_url = "http://127.0.0.1:9993/v1"
-model = "nomic-embed-text-v2-moe"
+model = "harrier-oss-v1-270m"
 fastembed_model = "nomic-ai/nomic-embed-text-v1.5-Q"
+sentence_transformers_model = "microsoft/harrier-oss-v1-270m"
 cache_dir = "models/embeddings"
-dimension = 768
+dimension = 640
 fallback_to_fastembed = true
 fallback_to_hash = true
 
@@ -1117,7 +1120,7 @@ def cmd_doctor(
         f"{msg} (thinking={'on' if cfg.llm.enable_thinking else 'off'}, binary: {llama_bin or 'not on PATH'})",
     )
 
-    # 3. Embedding server / local FastEmbed fallback
+    # 3. Embedding server / local embeddings
     if cfg.embedding.provider == "llama-server":
         embed_probe_cfg = cfg.llm.model_copy(update={"base_url": cfg.embedding.base_url})
         with LLMClient(embed_probe_cfg) as emb_srv:
@@ -1127,6 +1130,26 @@ def cmd_doctor(
             "[green]OK[/green]" if emb_ok else "[yellow]OFFLINE[/yellow]",
             f"{emb_msg} (model={cfg.embedding.model}, dim={cfg.embedding.dimension})",
         )
+    elif cfg.embedding.provider == "sentence-transformers":
+        try:
+            import importlib.metadata as importlib_metadata
+            import sentence_transformers  # type: ignore[import-not-found]  # noqa: F401
+
+            try:
+                st_ver = f"v{importlib_metadata.version('sentence-transformers')}"
+            except importlib_metadata.PackageNotFoundError:
+                st_ver = "installed"
+            tbl.add_row(
+                "Local Embeddings",
+                "[green]OK[/green]",
+                f"sentence-transformers {st_ver} (model={cfg.embedding.sentence_transformers_model}, dim={cfg.embedding.dimension})",
+            )
+        except ImportError:
+            tbl.add_row(
+                "Local Embeddings",
+                "[yellow]NOT INSTALLED[/yellow]",
+                f"Install local embeddings: `pip install sentence-transformers` (model={cfg.embedding.sentence_transformers_model})",
+            )
 
     try:
         import importlib.metadata as importlib_metadata

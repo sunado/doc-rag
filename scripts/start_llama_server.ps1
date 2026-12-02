@@ -16,7 +16,7 @@ param(
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 9992,
     [int]$EmbedPort = 9993,
-    [bool]$StartEmbedding = $true,
+    [bool]$StartEmbedding = $false,
     [int]$CtxSize = 0,
     [int]$Parallel = 0,
     [int]$EmbedCtxSize = 0,
@@ -30,8 +30,8 @@ param(
     [string]$CacheTypeK = "",
     [string]$CacheTypeV = "",
     [string]$CudaVersion = "13",
-    [string]$ModelRepo = "openbmb/MiniCPM5-2B-GGUF",
-    [string]$ModelFile = "MiniCPM5-2B-Q4_K_M.gguf",
+    [string]$ModelRepo = "LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+    [string]$ModelFile = "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
     [string]$EmbedModelRepo = "mykor/harrier-oss-v1-270m-GGUF",
     [string]$EmbedModelFile = "harrier-oss-v1-270M-Q8_0.gguf",
     [switch]$Background
@@ -176,8 +176,8 @@ $IsGpu = ($Mode -eq "cuda" -or $Mode -eq "vulkan")
 $Ngl = if ($IsGpu) { 99 } else { 0 }
 $EffectiveParallel = if ($Parallel -gt 0) { $Parallel } elseif ($IsGpu) { 4 } else { 1 }
 $EffectiveCtxSize = if ($CtxSize -gt 0) { $CtxSize } elseif ($IsGpu) { 16384 } else { 8192 }
-$EffectiveCacheTypeK = if ($CacheTypeK) { $CacheTypeK } elseif ($IsGpu) { "q8_0" } else { "q4_0" }
-$EffectiveCacheTypeV = if ($CacheTypeV) { $CacheTypeV } elseif ($IsGpu) { "q8_0" } else { "q4_0" }
+$EffectiveCacheTypeK = if ($CacheTypeK) { $CacheTypeK } else { "q8_0" }
+$EffectiveCacheTypeV = if ($CacheTypeV) { $CacheTypeV } else { "q8_0" }
 $EffectiveEmbedParallel = if ($EmbedParallel -gt 0) { $EmbedParallel } elseif ($IsGpu) { 4 } else { 2 }
 $EffectiveEmbedCtxSize = if ($EmbedCtxSize -gt 0) { $EmbedCtxSize } elseif ($IsGpu) { 8192 } else { 4096 }
 $EffectiveEmbedPooling = if ($EmbedPooling) {

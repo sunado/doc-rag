@@ -282,15 +282,15 @@ def test_effective_kg_concurrency_auto_and_override() -> None:
     assert idx_custom.effective_kg_concurrency(LLMConfig(backend="llama-server", device="cpu")) == 6
     assert idx_custom.effective_kg_concurrency(LLMConfig(backend="llama-cpp-python", device="cuda")) == 1
 
-    # KV cache quantization defaults: q8_0 on GPU (cuda), q4_0 on CPU, with explicit override support
+    # KV cache quantization defaults: q8_0 on both CPU and CUDA (with Flash Attention), with explicit override support
     cpu_llm = LLMConfig(device="cpu")
     cuda_llm = LLMConfig(device="cuda")
-    custom_llm = LLMConfig(device="cpu", cache_type_k="q8_0", cache_type_v="f16")
-    assert cpu_llm.effective_cache_type_k() == "q4_0"
-    assert cpu_llm.effective_cache_type_v() == "q4_0"
+    custom_llm = LLMConfig(device="cpu", cache_type_k="q4_0", cache_type_v="f16")
+    assert cpu_llm.effective_cache_type_k() == "q8_0"
+    assert cpu_llm.effective_cache_type_v() == "q8_0"
     assert cuda_llm.effective_cache_type_k() == "q8_0"
     assert cuda_llm.effective_cache_type_v() == "q8_0"
-    assert custom_llm.effective_cache_type_k() == "q8_0"
+    assert custom_llm.effective_cache_type_k() == "q4_0"
     assert custom_llm.effective_cache_type_v() == "f16"
 
 

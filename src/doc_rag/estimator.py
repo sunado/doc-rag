@@ -587,6 +587,8 @@ def _build_baseline_profile(config: AppConfig) -> RuntimeProfile:
         emb_sec = 0.0005
     elif emb_provider == "fastembed":
         emb_sec = 0.02 if config.llm.device == "cuda" else 0.04 * cpu_factor
+    elif emb_provider == "sentence-transformers":
+        emb_sec = 0.015 if config.llm.device == "cuda" else 0.08 * cpu_factor
     else:
         emb_sec = 0.015 if config.llm.device == "cuda" else 0.12 * cpu_factor
 

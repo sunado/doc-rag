@@ -38,7 +38,7 @@ OCR_ENGINE="${OCR_ENGINE:-rapidocr}"
 SKIP_OCR="${SKIP_OCR:-0}"
 SKIP_OCR_DOWNLOAD="${SKIP_OCR_DOWNLOAD:-0}"
 OCR_LANG="${OCR_LANG:-auto}"
-EMBEDDING_MODEL="${EMBEDDING_MODEL:-nomic-ai/nomic-embed-text-v1.5-Q}"
+EMBEDDING_MODEL="${EMBEDDING_MODEL:-microsoft/harrier-oss-v1-270m}"
 SKIP_EMBED_DOWNLOAD="${SKIP_EMBED_DOWNLOAD:-0}"
 SKIP_KG_LINK="${SKIP_KG_LINK:-0}"
 LINK_MODEL="${LINK_MODEL:-fastino/gliner2.5-multi-v1}"
@@ -224,8 +224,9 @@ model_name = sys.argv[1]
 cache_dir = sys.argv[2]
 
 cfg = EmbeddingConfig(
-    provider="fastembed",
-    fastembed_model=model_name,
+    provider="sentence-transformers",
+    sentence_transformers_model=model_name,
+    dimension=640,
     cache_dir=cache_dir,
     fallback_to_fastembed=False,
     fallback_to_hash=False,
@@ -280,7 +281,7 @@ echo "Add doc_rag to your PATH manually:"
 echo "  export PATH=\"$PROJECT_ROOT:$PROJECT_ROOT/scripts:\$PATH\""
 echo ""
 echo "Next steps:"
-echo "  1. Start llama.cpp servers (MiniCPM5 LLM on :9992 + harrier-oss embed on :9993):"
+echo "  1. Start llama.cpp chat LLM server (MiniCPM5 LLM on :9992; embeddings run locally via sentence-transformers):"
 echo "       $SCRIPT_DIR/start_llama_server.sh $MODE"
 echo "  2. Run doc_rag from anywhere:"
 echo "       doc_rag doctor"

@@ -215,9 +215,8 @@ def test_default_port_9992_and_sibling_temp_and_data_layout(tmp_path: Path, monk
     cfg = AppConfig()
     assert cfg.llm.base_url == "http://127.0.0.1:9992/v1"
     assert cfg.llm.enable_thinking is False
-    assert cfg.embedding.provider == "llama-server"
-    assert cfg.embedding.base_url == "http://127.0.0.1:9993/v1"
-    assert cfg.embedding.model == "harrier-oss-v1-270m"
+    assert cfg.embedding.provider == "sentence-transformers"
+    assert cfg.embedding.sentence_transformers_model == "microsoft/harrier-oss-v1-270m"
     assert cfg.embedding.dimension == 640
     assert cfg.indexing.chunk_size == 1500
     assert cfg.indexing.chunk_overlap == 200

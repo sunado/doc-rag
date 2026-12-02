@@ -130,18 +130,21 @@ model = "fastino/gliner2.5-multi-v1"
 # "auto" picks cuda if PyTorch CUDA is available, else cpu
 device = "auto"
 threshold = 0.45
-relation_threshold = 0.45
+relation_threshold = 0.62
 batch_size = 8
 max_entities_per_chunk = 12
 max_relations_per_chunk = 12
 keep_abbreviation_relations = true
+skip_table_relations = true
 
 [search]
 top_k = 8
-# Default retrieval: Vector + FTS5 RRF (set graph_weight > 0 e.g. 0.15-0.25 to enable KG traversal)
+# Default retrieval: Vector + FTS5 RRF on unlinked DBs; auto-enables KG (`linked_graph_weight`) once `doc_rag link` has run
 vector_weight = 0.67
 fts_weight = 0.33
 graph_weight = 0.0
+auto_enable_linked_graph = true
+linked_graph_weight = 0.15
 graph_hops = 1
 rrf_k = 60
 

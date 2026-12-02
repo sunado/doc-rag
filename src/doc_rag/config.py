@@ -148,14 +148,16 @@ class LinkingConfig(BaseModel):
     backend: Literal["gliner2", "llm", "heuristic"] = "gliner2"
     model: str = "fastino/gliner2.5-multi-v1"
     device: Literal["auto", "cpu", "cuda"] = "auto"
-    threshold: float = 0.40
-    relation_threshold: float = 0.40
-    endpoint_min_confidence: float = 0.35
+    threshold: float = 0.45
+    relation_threshold: float = 0.62
+    endpoint_min_confidence: float = 0.45
     batch_size: int = 8
     max_entities_per_chunk: int = 12
     max_relations_per_chunk: int = 12
     # Merge high-precision deterministic abbreviation pairs (`Full (ABBR)`) with GLiNER2 output
     keep_abbreviation_relations: bool = True
+    # Suppress GLiNER2 relation extraction on dense Markdown table windows (keeps entities, avoids column hallucinations)
+    skip_table_relations: bool = True
     # GLiNER2 entity label -> doc-rag KG entity_type
     entity_label_map: dict[str, str] = Field(
         default_factory=lambda: {
@@ -189,6 +191,9 @@ class SearchConfig(BaseModel):
     vector_weight: float = 0.67
     fts_weight: float = 0.33
     graph_weight: float = 0.0
+    # Auto-enable KG traversal only when the target DB has been linked via `doc-rag link`
+    auto_enable_linked_graph: bool = True
+    linked_graph_weight: float = 0.15
     graph_hops: int = 1
     rrf_k: int = 60
     max_context_chars: int = 10000
@@ -313,6 +318,8 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_LINK_THRESHOLD": ("linking", "threshold"),
         "DOC_RAG_LINK_BATCH_SIZE": ("linking", "batch_size"),
         "DOC_RAG_SEARCH_GRAPH_WEIGHT": ("search", "graph_weight"),
+        "DOC_RAG_SEARCH_AUTO_ENABLE_LINKED_GRAPH": ("search", "auto_enable_linked_graph"),
+        "DOC_RAG_SEARCH_LINKED_GRAPH_WEIGHT": ("search", "linked_graph_weight"),
     }
     for env_key, (section, field_name) in mapping.items():
         val = os.environ.get(env_key)

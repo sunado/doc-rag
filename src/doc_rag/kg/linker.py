@@ -39,6 +39,169 @@ _FILENAME_HEADING_RE = re.compile(
     r"^#{1,6}\s+.*\.(?:pdf|docx?|xlsx?|pptx?|txt|md|csv|html?|xml|json)\s*$",
     re.IGNORECASE,
 )
+_OCR_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:#{1,6}\s*OCR Content\b|Here is the cleaned Markdown\b|<!--\s*doc_rag:loc\b)",
+    re.IGNORECASE,
+)
+_CJK_ONLY_TOK_RE = re.compile(r"^[\u3040-\u30ff\u4e00-\u9fff\u3005\u30fc]+$")
+_PAREN_ABBR_SUFFIX_RE = re.compile(r"\s*[（(]\s*[A-Z][A-Za-z0-9\-/]{1,11}\s*[）)]\s*$")
+_OCR_SYMBOL_NOISE_RE = re.compile(r"[□☐■●○△▲※▶▽|—]")
+_NUMERIC_OR_MEASURE_RE = re.compile(
+    r"^[\d０-９,.\-～〜~/%％\s]+(?:位|人|人泊|件|回|日|日間|日間以上|月|年|円|万円|億円|万|億|社|個|km\s*2?|㎡)?$"
+)
+_FOOTNOTE_JUNK_RE = re.compile(
+    r"(?:出典|に基づき|が作成|ocr\s*content|here\s+is\s+the\s+cleaned|\d+\s+jnto\b)",
+    re.IGNORECASE,
+)
+_SURVEY_CODE_ABBR_RE = re.compile(r"^[A-Z]\d{1,2}$")
+_GENERIC_EN_ABBR_EXPANSIONS = frozenset(
+    {
+        "computing",
+        "materials",
+        "engineering",
+        "devices",
+        "research",
+        "system",
+        "systems",
+        "data",
+        "report",
+        "table",
+        "summary",
+        "analysis",
+        "overview",
+        "index",
+        "total",
+        "other",
+    }
+)
+_EN_ORG_SUFFIX_RE = re.compile(
+    r"\b(?:Organization|Organisation|Agency|Fund|Bank|Institute|Ministry|Bureau|"
+    r"Association|Committee|University|Council|Authority|Commission|Federation|"
+    r"Board|Corporation|Company|Center|Centre|Foundation|Office|Department)\b$",
+    re.IGNORECASE,
+)
+_JP_ADMIN_LOC_RE = re.compile(r"^[\u4e00-\u9fff\u30a0-\u30ff\u30fc]{2,12}[都道府県市区町村州省]$")
+_JP_FOOTNOTE_ATTRIBUTION_RE = re.compile(r"([^。\n]{2,60})に基づき([^。\n]{2,60})が作成")
+
+_LINKER_PIPELINE_VERSION = "v2"
+
+# Domain/range semantic type constraints for GLiNER2 relation extraction
+_RELATION_ALLOWED_TYPES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "FOUNDER_OF": (
+        frozenset({"PERSON"}),
+        frozenset({"ORG", "PRODUCT", "CONCEPT"}),
+    ),
+    "LOCATED_IN": (
+        frozenset({"LOCATION", "ORG"}),
+        frozenset({"LOCATION"}),
+    ),
+    "PUBLISHED_BY": (
+        frozenset({"PRODUCT", "CONCEPT", "TECH", "METRIC"}),
+        frozenset({"ORG", "PERSON"}),
+    ),
+    "CREATED_BY": (
+        frozenset({"PRODUCT", "CONCEPT", "TECH", "METRIC"}),
+        frozenset({"ORG", "PERSON"}),
+    ),
+    "MANAGES": (
+        frozenset({"ORG", "PERSON", "TECH", "PRODUCT"}),
+        frozenset({"ORG", "PRODUCT", "TECH", "CONCEPT", "METRIC", "LOCATION"}),
+    ),
+    "MEASURES": (
+        frozenset({"ORG", "PRODUCT", "TECH", "CONCEPT"}),
+        frozenset({"METRIC", "CONCEPT", "PRODUCT"}),
+    ),
+    "USES": (
+        frozenset({"ORG", "PERSON", "PRODUCT", "TECH", "CONCEPT"}),
+        frozenset({"PRODUCT", "TECH", "CONCEPT", "METRIC", "ORG"}),
+    ),
+    "PART_OF": (
+        frozenset({"LOCATION", "ORG", "PRODUCT", "TECH", "CONCEPT", "METRIC"}),
+        frozenset({"LOCATION", "ORG", "PRODUCT", "TECH", "CONCEPT"}),
+    ),
+    "APPLIES_TO": (
+        frozenset({"PRODUCT", "TECH", "CONCEPT", "METRIC", "ORG"}),
+        frozenset({"ORG", "PERSON", "PRODUCT", "TECH", "CONCEPT", "METRIC", "LOCATION"}),
+    ),
+}
+
+
+def _collapse_spaced_cjk(text: str) -> str:
+    """Merge vertical-PDF single-character CJK spacing (e.g. `日 本` -> `日本`, `フ ラ ン ス` -> `フランス`)."""
+    tokens = text.split()
+    if len(tokens) <= 1:
+        return text
+    merged: list[str] = [tokens[0]]
+    for tok in tokens[1:]:
+        prev = merged[-1]
+        if (
+            _CJK_ONLY_TOK_RE.match(prev)
+            and _CJK_ONLY_TOK_RE.match(tok)
+            and (len(prev) == 1 or len(tok) == 1)
+        ):
+            merged[-1] = prev + tok
+        else:
+            merged.append(tok)
+    return " ".join(merged)
+
+
+def _has_unbalanced_brackets(text: str) -> bool:
+    for open_ch, close_ch in (("(", ")"), ("（", "）"), ("「", "」"), ("【", "】"), ("[", "]")):
+        if text.count(open_ch) != text.count(close_ch):
+            return True
+    return False
+
+
+def _infer_entity_type_override(
+    name: str,
+    current_type: str,
+    rules: MergedLanguageRules,
+) -> str:
+    """Fix common multilingual typing errors (e.g. Japanese prefectures typed as ORG/PERSON, orgs typed as CONCEPT)."""
+    # Japanese/English organization patterns upgrade CONCEPT/TECH -> ORG
+    if current_type in {"CONCEPT", "TECH"}:
+        if _EN_ORG_SUFFIX_RE.search(name) or any(p.search(name) for p in rules.org_patterns):
+            return "ORG"
+    # Japanese administrative divisions (`〜県`, `〜市`, `〜州`, `〜省`) should be LOCATION unless org-suffixed
+    if current_type in {"ORG", "PERSON", "CONCEPT"} and _JP_ADMIN_LOC_RE.match(name):
+        if not any(p.search(name) for p in rules.org_patterns):
+            return "LOCATION"
+    return current_type
+
+
+def _is_relation_type_compatible(rel_type: str, src_type: str, tgt_type: str) -> bool:
+    """Check domain/range entity type compatibility for a semantic relation."""
+    if rel_type == "ABBREVIATION_OF":
+        return True
+    bounds = _RELATION_ALLOWED_TYPES.get(rel_type)
+    if bounds is not None:
+        allowed_src, allowed_tgt = bounds
+        if src_type not in allowed_src or tgt_type not in allowed_tgt:
+            return False
+    if rel_type == "PART_OF":
+        # Avoid statistical/tech codes (`VFN`, `TCEN`) or orgs being marked PART_OF a LOCATION,
+        # and require LOCATION PART_OF to target another LOCATION
+        if tgt_type == "LOCATION" and src_type != "LOCATION":
+            return False
+        if src_type == "LOCATION" and tgt_type != "LOCATION":
+            return False
+    return True
+
+
+def _is_footnote_compilation_false_relation(
+    rel_type: str,
+    src_name: str,
+    tgt_name: str,
+    source_text: str,
+) -> bool:
+    """Block false CREATED_BY/FOUNDER_OF extracted from Japanese chart compilation footnotes (`Xに基づきYが作成`)."""
+    if rel_type not in {"CREATED_BY", "FOUNDER_OF"} or "に基づき" not in source_text:
+        return False
+    for m in _JP_FOOTNOTE_ATTRIBUTION_RE.finditer(source_text):
+        clause = m.group(0)
+        if src_name in clause and tgt_name in clause:
+            return True
+    return False
 
 
 class CJKTokenSplitter:
@@ -66,7 +229,7 @@ class CJKTokenSplitter:
 def _strip_unbalanced_paren_tail(text: str) -> str:
     """Truncate dangling unclosed parenthetical tails (e.g. `日本政府観光局（JNTO` -> `日本政府観光局`)."""
     out = text
-    for open_ch, close_ch in (("(", ")"), ("（", "）"), ("「", "」"), ("【", "】")):
+    for open_ch, close_ch in (("(", ")"), ("（", "）"), ("「", "」"), ("【", "】"), ("[", "]")):
         if open_ch in out and out.count(open_ch) > out.count(close_ch):
             idx = out.rfind(open_ch)
             prefix = out[:idx].strip()
@@ -77,37 +240,149 @@ def _strip_unbalanced_paren_tail(text: str) -> str:
 
 def _prepare_chunk_text_for_gliner(text: str, max_chars: int = 1000) -> str:
     """Clean raw Markdown table pipes and filename headings so GLiNER2 sees clean prose/clauses."""
-    lines: list[str] = []
+    windows = _prepare_gliner_windows(text, window_chars=max_chars, overlap_chars=0, max_windows=1)
+    return windows[0][0] if windows else ""
+
+
+def _prepare_gliner_windows(
+    text: str,
+    *,
+    window_chars: int = 950,
+    overlap_chars: int = 120,
+    max_windows: int = 3,
+) -> list[tuple[str, bool]]:
+    """Split a chunk into line-aligned cleaned windows `(window_text, is_table_heavy)`.
+
+    Covers full 2000-char chunks without silent truncation, strips OCR/filename boilerplate,
+    and flags dense Markdown table windows so relation extraction can be skipped on table rows
+    while still extracting entities.
+    """
+    cleaned_lines: list[tuple[str, bool]] = []
     for raw_ln in text.splitlines():
         s = raw_ln.strip()
         if not s:
             continue
-        if _FILENAME_HEADING_RE.match(s):
+        if _FILENAME_HEADING_RE.match(s) or _OCR_BOILERPLATE_LINE_RE.match(s):
             continue
-        # Skip Markdown table separator rows `| --- | --- |`
-        if s.startswith("|") and s.endswith("|"):
+        # Handle Markdown table lines separately from prose
+        if s.startswith("|") and s.endswith("|") and s.count("|") >= 2:
             cells = [c.strip() for c in s.strip("|").split("|")]
             if all(set(c) <= {"-", ":", " "} for c in cells):
                 continue
             non_empty = [c for c in cells if c]
             if non_empty:
-                lines.append(" — ".join(non_empty))
+                # Join with newline/space rather than fake `—` clauses; mark as table line
+                cleaned_lines.append(("  ".join(non_empty), True))
             continue
-        # Strip leading markdown heading `#`
         if s.startswith("#"):
             s = s.lstrip("#").strip()
+            # Skip bare page/slide/sheet headings like `Page 12`, `Slide 4`
+            if re.fullmatch(r"(?:Page|Slide|Sheet)\s+['\"]?[^'\"]+['\"]?", s, re.IGNORECASE):
+                continue
         if s:
-            lines.append(s)
-    cleaned = "\n".join(lines).strip()
-    return cleaned[:max_chars] if len(cleaned) > max_chars else cleaned
+            cleaned_lines.append((s, False))
+
+    if not cleaned_lines:
+        return []
+
+    windows: list[tuple[str, bool]] = []
+    n = len(cleaned_lines)
+    idx = 0
+    while idx < n and len(windows) < max_windows:
+        start_idx = idx
+        buf: list[str] = []
+        buf_len = 0
+        table_cnt = 0
+        prose_cnt = 0
+        while idx < n:
+            ln, is_tbl = cleaned_lines[idx]
+            add_len = len(ln) + (1 if buf else 0)
+            if buf and buf_len + add_len > window_chars:
+                break
+            # Truncate single ultra-wide Excel row to window_chars
+            if not buf and len(ln) > window_chars:
+                ln = ln[:window_chars]
+            buf.append(ln)
+            buf_len += len(ln) + (1 if len(buf) > 1 else 0)
+            if is_tbl:
+                table_cnt += 1
+            else:
+                prose_cnt += 1
+            idx += 1
+
+        win_text = "\n".join(buf).strip()
+        total_ln = table_cnt + prose_cnt
+        is_table_heavy = total_ln > 0 and (table_cnt / total_ln) >= 0.45
+        if len(win_text) >= 8:
+            windows.append((win_text, is_table_heavy))
+
+        if idx >= n or overlap_chars <= 0:
+            break
+        back_idx = idx
+        ov = 0
+        while back_idx > start_idx + 1 and ov < overlap_chars:
+            back_idx -= 1
+            ov += len(cleaned_lines[back_idx][0]) + 1
+        idx = back_idx
+
+    return windows
+
+
+def _merge_raw_gliner_outputs(outputs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge GLiNER2 raw dicts from multiple windows of the same chunk."""
+    if not outputs:
+        return {}
+    if len(outputs) == 1:
+        return outputs[0] if isinstance(outputs[0], dict) else {}
+
+    merged_ents: dict[str, list[Any]] = {}
+    merged_rels: dict[str, list[Any]] = {}
+    for out in outputs:
+        if not isinstance(out, dict):
+            continue
+        raw_e = out.get("entities")
+        if isinstance(raw_e, dict):
+            for lbl, items in raw_e.items():
+                if isinstance(items, list):
+                    merged_ents.setdefault(lbl, []).extend(items)
+        raw_r = out.get("relation_extraction") or out.get("relations")
+        if isinstance(raw_r, dict):
+            for lbl, items in raw_r.items():
+                if isinstance(items, list):
+                    merged_rels.setdefault(lbl, []).extend(items)
+    merged: dict[str, Any] = {"entities": merged_ents}
+    if merged_rels:
+        merged["relation_extraction"] = merged_rels
+    return merged
 
 
 def _clean_gliner_entity(raw: str, rules: MergedLanguageRules) -> str:
-    trimmed = _strip_unbalanced_paren_tail(raw.replace("\u3000", " ").strip())
-    cleaned = _clean_phrase(trimmed, rules)
-    if not cleaned or _is_noise_entity(cleaned, rules):
+    text = raw.replace("\u3000", " ").replace("\n", " ").strip()
+    if not text or _OCR_SYMBOL_NOISE_RE.search(text):
         return ""
-    if len(cleaned) > 56:
+    if _FOOTNOTE_JUNK_RE.search(text):
+        return ""
+    # Strip trailing parenthetical abbreviation (`日本政府観光局（JNTO）` -> `日本政府観光局`)
+    stripped_abbr = _PAREN_ABBR_SUFFIX_RE.sub("", text).strip()
+    if len(stripped_abbr) >= 2:
+        text = stripped_abbr
+    # Strip dangling unclosed paren tail BEFORE and AFTER `_clean_phrase` (which strips trailing `）`)
+    text = _strip_unbalanced_paren_tail(text)
+    cleaned = _clean_phrase(text, rules)
+    cleaned = _strip_unbalanced_paren_tail(cleaned)
+    cleaned = _collapse_spaced_cjk(cleaned)
+    cleaned = _clean_phrase(cleaned, rules)
+    if not cleaned:
+        return ""
+    if _has_unbalanced_brackets(cleaned):
+        return ""
+    if _OCR_SYMBOL_NOISE_RE.search(cleaned) or _FOOTNOTE_JUNK_RE.search(cleaned):
+        return ""
+    if _NUMERIC_OR_MEASURE_RE.match(cleaned):
+        return ""
+    if _is_noise_entity(cleaned, rules):
+        return ""
+    if len(cleaned) > 48:
         return ""
     return cleaned
 
@@ -127,12 +402,27 @@ def _extract_deterministic_abbreviations(
             abbr_clean = _clean_gliner_entity(abbr_raw, rules)
             if not full_clean or not abbr_clean:
                 continue
+            # Reject questionnaire/section item codes (E1, A1, B1, J2, F3)
+            if _SURVEY_CODE_ABBR_RE.match(abbr_clean):
+                continue
+            # Reject single generic English words (`Computing`, `Materials`, `Engineering`)
             fl, al = full_clean.lower(), abbr_clean.lower()
+            if fl in _GENERIC_EN_ABBR_EXPANSIONS:
+                continue
+            # Reject leading Japanese verb prefixes glued onto org names (`発行日本政府観光局`)
+            if full_clean.startswith(("発行", "作成", "公表", "編集", "編著")):
+                trimmed = full_clean[2:].strip()
+                if len(trimmed) >= 2:
+                    full_clean = trimmed
+                    fl = full_clean.lower()
             if fl == al or (al, fl) in seen_pairs:
                 continue
             seen_pairs.add((al, fl))
-            ents.append(EntityItem(name=full_clean, entity_type="CONCEPT", description=f"Expanded form of {abbr_clean}"))
-            ents.append(EntityItem(name=abbr_clean, entity_type="TECH", description=f"Abbreviation for {full_clean}"))
+
+            inferred_type = _infer_entity_type_override(full_clean, "CONCEPT", rules)
+            abbr_type = inferred_type if inferred_type == "ORG" else "TECH"
+            ents.append(EntityItem(name=full_clean, entity_type=inferred_type, description=f"Expanded form of {abbr_clean}"))
+            ents.append(EntityItem(name=abbr_clean, entity_type=abbr_type, description=f"Abbreviation for {full_clean}"))
             rels.append(
                 RelationItem(
                     source=abbr_clean,
@@ -186,6 +476,7 @@ def parse_gliner2_output(
                 clean = _clean_gliner_entity(raw_text, rules)
                 if not clean:
                     continue
+                fixed_type = _infer_entity_type_override(clean, mapped_type, rules)
                 norm = clean.lower()
                 prev = ent_best.get(norm)
                 if prev is None or conf > prev[0]:
@@ -193,15 +484,16 @@ def parse_gliner2_output(
                         conf,
                         EntityItem(
                             name=clean,
-                            entity_type=mapped_type,
-                            description=f"GLiNER2 {mapped_type.lower()} (conf={conf:.2f})",
+                            entity_type=fixed_type,
+                            description=f"GLiNER2 {fixed_type.lower()} (conf={conf:.2f})",
                         ),
                     )
 
-    # 2) Semantic relations with endpoint + relation confidence gating & self-substring filtering
+    # 2) Semantic relations with confidence, endpoint, footnote, and type-compatibility gating
     rel_best: dict[tuple[str, str, str], tuple[float, RelationItem]] = {}
     raw_rels = raw_output.get("relation_extraction") or raw_output.get("relations") or {}
     ep_min = max(0.0, min(config.endpoint_min_confidence, config.threshold))
+    unseen_ep_min = max(0.65, config.endpoint_min_confidence)
     if isinstance(raw_rels, dict):
         for raw_rel_type, items in raw_rels.items():
             rel_type = _normalize_relation_type(raw_rel_type)
@@ -245,17 +537,45 @@ def parse_gliner2_output(
                     continue
                 if src_norm == tgt_norm:
                     continue
+                if _is_footnote_compilation_false_relation(rel_type, src_clean, tgt_clean, source_text):
+                    continue
 
-                # Ensure relation endpoints are present in entity map
+                # Determine endpoint types; only auto-promote unseen endpoints if high confidence
+                if src_norm in ent_best:
+                    src_type = ent_best[src_norm][1].entity_type
+                else:
+                    if head_conf < unseen_ep_min:
+                        continue
+                    src_type = _infer_entity_type_override(src_clean, "CONCEPT", rules)
+
+                if tgt_norm in ent_best:
+                    tgt_type = ent_best[tgt_norm][1].entity_type
+                else:
+                    if tail_conf < unseen_ep_min:
+                        continue
+                    tgt_type = _infer_entity_type_override(tgt_clean, "CONCEPT", rules)
+
+                if not _is_relation_type_compatible(rel_type, src_type, tgt_type):
+                    continue
+
+                # Ensure validated endpoints are present in entity map
                 if src_norm not in ent_best:
                     ent_best[src_norm] = (
                         head_conf,
-                        EntityItem(name=src_clean, entity_type="CONCEPT", description=f"GLiNER2 relation endpoint (conf={head_conf:.2f})"),
+                        EntityItem(
+                            name=src_clean,
+                            entity_type=src_type,
+                            description=f"GLiNER2 relation endpoint (conf={head_conf:.2f})",
+                        ),
                     )
                 if tgt_norm not in ent_best:
                     ent_best[tgt_norm] = (
                         tail_conf,
-                        EntityItem(name=tgt_clean, entity_type="CONCEPT", description=f"GLiNER2 relation endpoint (conf={tail_conf:.2f})"),
+                        EntityItem(
+                            name=tgt_clean,
+                            entity_type=tgt_type,
+                            description=f"GLiNER2 relation endpoint (conf={tail_conf:.2f})",
+                        ),
                     )
 
                 rkey = (src_norm, rel_type, tgt_norm)
@@ -276,10 +596,26 @@ def parse_gliner2_output(
     # 3) Merge deterministic high-precision abbreviation pairs if enabled
     if config.keep_abbreviation_relations:
         abbr_ents, abbr_rels = _extract_deterministic_abbreviations(source_text, rules)
+        # First ensure expanded forms inherit GLiNER2 types if already recognized
+        full_types: dict[str, str] = {}
+        for rel in abbr_rels:
+            fn = rel.target.lower()
+            an = rel.source.lower()
+            if fn in ent_best:
+                full_types[an] = ent_best[fn][1].entity_type
         for ent in abbr_ents:
             norm = ent.normalized_name
+            inherited = full_types.get(norm)
+            if inherited and inherited != "CONCEPT":
+                ent = EntityItem(name=ent.name, entity_type=inherited, description=ent.description)
             if norm not in ent_best:
                 ent_best[norm] = (0.95, ent)
+            elif ent_best[norm][1].entity_type == "TECH" and ent.entity_type == "ORG":
+                # Upgrade generic TECH acronym to ORG when expansion is an organization
+                ent_best[norm] = (
+                    max(ent_best[norm][0], 0.95),
+                    EntityItem(name=ent_best[norm][1].name, entity_type="ORG", description=ent.description),
+                )
         for rel in abbr_rels:
             rkey = (rel.source.lower(), rel.relation_type, rel.target.lower())
             if rkey not in rel_best:
@@ -317,12 +653,15 @@ class GLiNER2KGExtractor:
         self.rules_dir = rules_dir
         self._model: Any = model
         self._schema: Any = None
+        self._entity_only_schema: Any = None
         self.active_device: str = "cpu"
 
     def _ensure_loaded(self) -> Any:
         if self._model is not None:
             if self._schema is None:
-                self._schema = self._build_schema(self._model)
+                self._schema = self._build_schema(self._model, include_relations=True)
+            if self._entity_only_schema is None:
+                self._entity_only_schema = self._build_schema(self._model, include_relations=False)
             return self._model
 
         try:
@@ -354,14 +693,15 @@ class GLiNER2KGExtractor:
 
         self._model = model
         self.active_device = target_device
-        self._schema = self._build_schema(model)
+        self._schema = self._build_schema(model, include_relations=True)
+        self._entity_only_schema = self._build_schema(model, include_relations=False)
         return self._model
 
-    def _build_schema(self, model: Any) -> Any:
+    def _build_schema(self, model: Any, *, include_relations: bool = True) -> Any:
         ent_labels = list(self.config.entity_label_map.keys())
         rel_labels = list(self.config.relation_labels)
         schema = model.create_schema().entities(ent_labels)
-        if rel_labels:
+        if include_relations and rel_labels:
             schema = schema.relations(rel_labels)
         return schema
 
@@ -370,6 +710,7 @@ class GLiNER2KGExtractor:
         model: Any,
         sub_texts: list[str],
         *,
+        schema: Any,
         batch_size: int,
         decode_thr: float,
     ) -> list[dict[str, Any]]:
@@ -388,7 +729,7 @@ class GLiNER2KGExtractor:
                 return list(
                     model.batch_extract(
                         texts_in,
-                        self._schema,
+                        schema,
                         batch_size=bs,
                         threshold=decode_thr,
                         include_confidence=True,
@@ -397,7 +738,7 @@ class GLiNER2KGExtractor:
             return [
                 model.extract(
                     t,
-                    self._schema,
+                    schema,
                     threshold=decode_thr,
                     include_confidence=True,
                 )
@@ -413,7 +754,7 @@ class GLiNER2KGExtractor:
             import torch
 
             logger.warning(
-                "GLiNER2 CUDA OOM on sub-batch of %d chunks (batch_size=%d); retrying one chunk at a time.",
+                "GLiNER2 CUDA OOM on sub-batch of %d windows (batch_size=%d); retrying one window at a time.",
                 len(sub_texts),
                 batch_size,
             )
@@ -439,13 +780,22 @@ class GLiNER2KGExtractor:
         if not texts:
             return []
         model = self._ensure_loaded()
-        prepared = [_prepare_chunk_text_for_gliner(t) for t in texts]
-        non_empty_indices = [i for i, p in enumerate(prepared) if len(p) >= 8]
         results: list[KGExtractionResult] = [KGExtractionResult() for _ in texts]
-        if not non_empty_indices:
+
+        # Build full-chunk overlapping windows; route dense table windows to entity-only schema
+        prose_jobs: list[tuple[int, str]] = []
+        table_jobs: list[tuple[int, str]] = []
+        for idx, raw_text in enumerate(texts):
+            windows = _prepare_gliner_windows(raw_text, window_chars=950, overlap_chars=120, max_windows=3)
+            for win_text, is_table_heavy in windows:
+                if is_table_heavy and self.config.skip_table_relations:
+                    table_jobs.append((idx, win_text))
+                else:
+                    prose_jobs.append((idx, win_text))
+
+        if not prose_jobs and not table_jobs:
             return results
 
-        run_texts = [prepared[i] for i in non_empty_indices]
         # Pass the lower threshold to GLiNER2 so per-task gating happens cleanly in parse_gliner2_output
         decode_thr = max(
             0.20,
@@ -457,27 +807,40 @@ class GLiNER2KGExtractor:
         )
         batch_size = max(1, self.config.batch_size)
         sub_step = max(batch_size * 4, 64)
-        raw_outputs: list[dict[str, Any]] = []
-        total_run = len(run_texts)
+        total_jobs = len(prose_jobs) + len(table_jobs)
+        completed_jobs = 0
+        per_chunk_outputs: dict[int, list[dict[str, Any]]] = {}
 
-        for start in range(0, total_run, sub_step):
-            sub_texts = run_texts[start : start + sub_step]
-            raw_outputs.extend(
-                self._run_model_subbatch(
+        def _execute_jobs(jobs: list[tuple[int, str]], schema: Any) -> None:
+            nonlocal completed_jobs
+            for start in range(0, len(jobs), sub_step):
+                batch_jobs = jobs[start : start + sub_step]
+                sub_texts = [t for _, t in batch_jobs]
+                raw_outs = self._run_model_subbatch(
                     model,
                     sub_texts,
+                    schema=schema,
                     batch_size=batch_size,
                     decode_thr=decode_thr,
                 )
-            )
-            if on_progress and total_run >= 256:
-                done = min(total_run, start + len(sub_texts))
-                if done == total_run or done % 256 < sub_step:
-                    on_progress(done, total_run)
+                for (chunk_idx, _), raw_out in zip(batch_jobs, raw_outs):
+                    per_chunk_outputs.setdefault(chunk_idx, []).append(
+                        raw_out if isinstance(raw_out, dict) else {}
+                    )
+                completed_jobs += len(batch_jobs)
+                if on_progress and total_jobs >= 256:
+                    if completed_jobs == total_jobs or completed_jobs % 256 < sub_step:
+                        on_progress(completed_jobs, total_jobs)
 
-        for idx, raw_out in zip(non_empty_indices, raw_outputs):
+        if prose_jobs:
+            _execute_jobs(prose_jobs, self._schema)
+        if table_jobs:
+            _execute_jobs(table_jobs, self._entity_only_schema)
+
+        for idx, win_outs in per_chunk_outputs.items():
+            merged = _merge_raw_gliner_outputs(win_outs)
             results[idx] = parse_gliner2_output(
-                raw_out if isinstance(raw_out, dict) else {},
+                merged,
                 source_text=texts[idx],
                 config=self.config,
                 languages=self.languages,
@@ -536,7 +899,7 @@ class KnowledgeGraphLinker:
         model_id = lcfg.model if lcfg.backend == "gliner2" else (
             self.config.llm.model if lcfg.backend == "llm" else "heuristic"
         )
-        return f"{file_hash}|{lcfg.backend}|{model_id}|{lcfg.threshold:.2f}|{lcfg.relation_threshold:.2f}"
+        return f"{file_hash}|{lcfg.backend}|{model_id}|{lcfg.threshold:.2f}|{lcfg.relation_threshold:.2f}|{_LINKER_PIPELINE_VERSION}"
 
     def _extract_document_kg(
         self,

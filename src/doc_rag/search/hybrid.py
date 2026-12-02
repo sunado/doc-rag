@@ -36,15 +36,25 @@ class HybridSearchEngine:
         self.llm_client = llm_client
         self.config = config or SearchConfig()
 
+    def _effective_graph_weight(self) -> float:
+        """Resolve effective KG weight: explicit `graph_weight > 0`, else auto-enable only for `link`ed DBs."""
+        if self.config.graph_weight > 0:
+            return float(self.config.graph_weight)
+        if self.config.auto_enable_linked_graph and hasattr(self.store, "get_meta_value"):
+            if self.store.get_meta_value("kg_linker_backend"):
+                return max(0.0, float(self.config.linked_graph_weight))
+        return 0.0
+
     def retrieve(self, query: str, top_k: int | None = None) -> tuple[list[SearchHit], list[dict[str, Any]]]:
-        """Run hybrid retrieval (Vector + FTS5 by default, plus optional KG traversal when graph_weight > 0)."""
+        """Run hybrid retrieval (Vector + FTS5 by default, plus KG traversal when enabled or DB was linked)."""
         k = top_k or self.config.top_k
         pool_k = max(k * 3, 20)
         rrf_k = self.config.rrf_k
 
+        eff_graph_weight = self._effective_graph_weight()
         use_vec = self.config.vector_weight > 0
         use_fts = self.config.fts_weight > 0
-        use_graph = self.config.graph_weight > 0
+        use_graph = eff_graph_weight > 0
 
         query_vec: list[float] | None = None
         if use_vec or use_graph:
@@ -143,17 +153,17 @@ class HybridSearchEngine:
         for cid in candidate_ids:
             if not has_primary:
                 # Pure `kg_only` mode
-                fused_scores[cid] = self.config.graph_weight / (rrf_k + graph_ranks[cid]) if cid in graph_ranks else 0.0
+                fused_scores[cid] = eff_graph_weight / (rrf_k + graph_ranks[cid]) if cid in graph_ranks else 0.0
                 continue
 
             base = base_scores.get(cid, 0.0)
             if cid in graph_ranks:
                 if base > 0.0:
                     # Bounded tie-breaker/corroboration bonus: supports Vector+FTS without overriding v=1,f=1
-                    kg_bonus = (0.25 * self.config.graph_weight) / (rrf_k + graph_ranks[cid])
+                    kg_bonus = (0.25 * eff_graph_weight) / (rrf_k + graph_ranks[cid])
                 else:
                     # KG-only cross-chunk bridge candidate (can fill tail slots without displacing top primary hits)
-                    kg_bonus = (0.45 * self.config.graph_weight) / (rrf_k + graph_ranks[cid])
+                    kg_bonus = (0.45 * eff_graph_weight) / (rrf_k + graph_ranks[cid])
                 fused_scores[cid] = base + kg_bonus
             else:
                 fused_scores[cid] = base
@@ -230,11 +240,19 @@ class HybridSearchEngine:
             context_blocks.append(block)
             used_chars += len(block)
 
-        kg_lines = [
-            f"- ({t['source']}) --[{t['relation']}]--> ({t['target']})"
-            + (f": {t['description']}" if t.get("description") else "")
-            for t in triples[:12]
-        ]
+        kg_lines: list[str] = []
+        seen_kg_keys: set[tuple[str, str, str]] = set()
+        for t in triples:
+            k_trip = (str(t["source"]).lower(), str(t["relation"]), str(t["target"]).lower())
+            if k_trip in seen_kg_keys:
+                continue
+            seen_kg_keys.add(k_trip)
+            kg_lines.append(
+                f"- ({t['source']}) --[{t['relation']}]--> ({t['target']})"
+                + (f": {t['description']}" if t.get("description") else "")
+            )
+            if len(kg_lines) >= 12:
+                break
 
         user_prompt = f"Question: {query}\n\n"
         if kg_lines:

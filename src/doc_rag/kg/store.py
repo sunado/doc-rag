@@ -295,6 +295,14 @@ class KnowledgeGraphStore:
             self.conn.execute("DELETE FROM fts_chunks WHERE rowid = ?", (cid,))
 
         self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+        self.conn.execute("DELETE FROM meta WHERE key = ?", (f"link_fp:{doc_id}",))
+        rem_linked = self.conn.execute(
+            "SELECT 1 FROM meta WHERE key LIKE 'link_fp:%' LIMIT 1"
+        ).fetchone()
+        if rem_linked is None:
+            self.conn.execute(
+                "DELETE FROM meta WHERE key IN ('kg_linker_backend', 'kg_linker_model')"
+            )
         self._prune_orphan_entities_in_tx()
 
     def delete_document_by_path(self, file_path: str) -> bool:
@@ -831,6 +839,7 @@ class KnowledgeGraphStore:
         triples: list[dict[str, Any]] = []
         triple_scores: list[float] = []
         seen_rel_ids: set[int] = set()
+        seen_triple_keys: set[tuple[int, str, int]] = set()
 
         for hop in range(max(1, hops)):
             if not frontier or len(triples) >= max_triples:
@@ -904,18 +913,21 @@ class KnowledgeGraphStore:
                 if rid in seen_rel_ids:
                     continue
                 seen_rel_ids.add(rid)
-                triples.append(
-                    {
-                        "source": str(r["src_name"]),
-                        "source_type": str(r["src_type"]),
-                        "relation": str(r["relation_type"]),
-                        "target": str(r["tgt_name"]),
-                        "target_type": str(r["tgt_type"]),
-                        "description": str(r["description"]),
-                        "chunk_id": int(r["chunk_id"]),
-                    }
-                )
-                triple_scores.append(edge_score)
+                tkey = (int(r["src_id"]), str(r["relation_type"]), int(r["tgt_id"]))
+                if tkey not in seen_triple_keys:
+                    seen_triple_keys.add(tkey)
+                    triples.append(
+                        {
+                            "source": str(r["src_name"]),
+                            "source_type": str(r["src_type"]),
+                            "relation": str(r["relation_type"]),
+                            "target": str(r["tgt_name"]),
+                            "target_type": str(r["tgt_type"]),
+                            "description": str(r["description"]),
+                            "chunk_id": int(r["chunk_id"]),
+                        }
+                    )
+                    triple_scores.append(edge_score)
 
                 out_deg = max(1, frontier_deg.get(u, 1))
                 w = min(1.5, max(0.1, float(r["weight"])))

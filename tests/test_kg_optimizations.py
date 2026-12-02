@@ -593,3 +593,150 @@ def test_stage2_link_with_stub_gliner2_replaces_kg_and_is_incremental(tmp_path: 
         }
         assert ent_types.get("Carlota Sage") == "PERSON"
         assert ent_types.get("Pocket CISO") == "ORG"
+
+
+def test_kg_linker_quality_guards_windows_and_dedup() -> None:
+    from doc_rag.config import LinkingConfig
+    from doc_rag.kg.linker import (
+        GLiNER2KGExtractor,
+        _prepare_gliner_windows,
+        parse_gliner2_output,
+    )
+
+    lcfg = LinkingConfig(threshold=0.45, relation_threshold=0.62, endpoint_min_confidence=0.45)
+
+    # 1) Entity hygiene, CJK vertical-space collapsing, org typing, and relation semantic guards
+    source_text = (
+        "出典：観光庁「訪日外国人消費動向調査」に基づき日本政府観光局（JNTO）が作成。\n"
+        "国連世界観光機関（UNWTO）と観光庁は統計を連携する。\n"
+        "設問項目（E1）および Joint Laboratory for Computing (JLESC) を参照。"
+    )
+    raw = {
+        "entities": {
+            "organization": [
+                {"text": "日本政府観光局（JNTO）", "confidence": 0.95},
+                {"text": "観光庁", "confidence": 0.93},
+                {"text": "岩手県", "confidence": 0.88},  # prefecture must become LOCATION
+            ],
+            "location": [
+                {"text": "日 本", "confidence": 0.92},
+                {"text": "フ ラ ン ス", "confidence": 0.90},
+                {"text": "高知", "confidence": 0.85},
+            ],
+            "metric": [
+                {"text": "40 位", "confidence": 0.91},
+                {"text": "75,000", "confidence": 0.89},
+                {"text": "OCR Content", "confidence": 0.95},
+            ],
+            "concept": [
+                {"text": "本書", "confidence": 0.95},
+                {"text": "国連世界観光機関", "confidence": 0.90},  # org_patterns upgrades to ORG
+                {"text": "船舶)券", "confidence": 0.90},  # unbalanced closing paren -> drop
+                {"text": "□ 中国", "confidence": 0.90},  # OCR checkbox symbol -> drop
+                {"text": "国籍", "confidence": 0.85},
+            ],
+            "technology": [
+                {"text": "VFN", "confidence": 0.88},
+            ],
+        },
+        "relation_extraction": {
+            "founder_of": [
+                # Non-PERSON source must be rejected
+                {
+                    "head": {"text": "日本政府観光局（JNTO）", "confidence": 0.92},
+                    "tail": {"text": "観光庁", "confidence": 0.92},
+                    "confidence": 0.85,
+                }
+            ],
+            "created_by": [
+                # ORG -> ORG and footnote compilation clause must be rejected
+                {
+                    "head": {"text": "観光庁", "confidence": 0.92},
+                    "tail": {"text": "日本政府観光局（JNTO）", "confidence": 0.92},
+                    "confidence": 0.85,
+                }
+            ],
+            "located_in": [
+                # Non-LOCATION target (`国籍`) must be rejected
+                {
+                    "head": {"text": "高知", "confidence": 0.85},
+                    "tail": {"text": "国籍", "confidence": 0.85},
+                    "confidence": 0.85,
+                }
+            ],
+            "part_of": [
+                # TECH code PART_OF LOCATION must be rejected
+                {
+                    "head": {"text": "VFN", "confidence": 0.88},
+                    "tail": {"text": "フ ラ ン ス", "confidence": 0.90},
+                    "confidence": 0.82,
+                }
+            ],
+        },
+    }
+    parsed = parse_gliner2_output(raw, source_text=source_text, config=lcfg)
+    ent_types = {e.name: e.entity_type for e in parsed.entities}
+
+    # Hygiene checks
+    assert "日本政府観光局" in ent_types and ent_types["日本政府観光局"] == "ORG"
+    assert ent_types.get("JNTO") == "ORG"  # inherited ORG instead of TECH
+    assert ent_types.get("国連世界観光機関") == "ORG"
+    assert ent_types.get("UNWTO") == "ORG"
+    assert ent_types.get("岩手県") == "LOCATION"
+    assert "日本" in ent_types and "日 本" not in ent_types
+    assert "フランス" in ent_types and "フ ラ ン ス" not in ent_types
+    for bad in ("日本政府観光局（JNTO", "40 位", "75,000", "OCR Content", "本書", "船舶)券", "□ 中国", "E1"):
+        assert bad not in ent_types
+
+    # All 4 hallucinated semantic relations must be rejected; clean abbreviations remain
+    rel_set = {(r.source, r.relation_type, r.target) for r in parsed.relations}
+    assert ("JNTO", "ABBREVIATION_OF", "日本政府観光局") in rel_set
+    assert ("UNWTO", "ABBREVIATION_OF", "国連世界観光機関") in rel_set
+    assert not any(rt in {"FOUNDER_OF", "CREATED_BY", "LOCATED_IN", "PART_OF"} for _, rt, _ in rel_set)
+
+    # 2) Windowing covers full 2000-char chunks & marks table-heavy windows for entity-only schema
+    long_prose = "\n".join(f"Sentence {i} discusses Japanese tourism statistics and JNTO programs." for i in range(28))
+    wins = _prepare_gliner_windows(long_prose, window_chars=950, overlap_chars=120, max_windows=3)
+    assert len(wins) >= 2
+    assert all(not is_tbl for _, is_tbl in wins)
+    assert "Sentence 27" in wins[-1][0]
+
+    table_chunk = "\n".join(
+        [
+            "| Prefecture | Arrivals | Share |",
+            "| --- | --- | --- |",
+            "| Tokyo | 15000000 | 42% |",
+            "| Osaka | 11000000 | 31% |",
+            "| Kyoto | 8000000 | 22% |",
+        ]
+    )
+    tbl_wins = _prepare_gliner_windows(table_chunk, window_chars=950, overlap_chars=120, max_windows=3)
+    assert len(tbl_wins) == 1 and tbl_wins[0][1] is True
+
+    # Verify GLiNER2KGExtractor routes table windows to entity-only schema
+    class _SchemaSpy:
+        def __init__(self) -> None:
+            self.has_rels = False
+
+        def entities(self, _e: Any) -> "_SchemaSpy":
+            return self
+
+        def relations(self, _r: Any) -> "_SchemaSpy":
+            self.has_rels = True
+            return self
+
+    class _ModelSpy:
+        def __init__(self) -> None:
+            self.seen_has_rels: list[bool] = []
+
+        def create_schema(self) -> _SchemaSpy:
+            return _SchemaSpy()
+
+        def batch_extract(self, texts: list[str], schema: _SchemaSpy, **_kw: Any) -> list[dict[str, Any]]:
+            self.seen_has_rels.extend([schema.has_rels] * len(texts))
+            return [{} for _ in texts]
+
+    spy = _ModelSpy()
+    ext = GLiNER2KGExtractor(lcfg, model=spy)
+    ext.extract_batch(["JNTO promotes tourism in Tokyo and Kyoto.", table_chunk])
+    assert spy.seen_has_rels == [True, False]

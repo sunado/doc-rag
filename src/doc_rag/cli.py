@@ -1042,6 +1042,8 @@ top_k = 8
 vector_weight = 0.67
 fts_weight = 0.33
 graph_weight = 0.0
+auto_enable_linked_graph = true
+linked_graph_weight = 0.15
 graph_hops = 1
 
 [mcp]

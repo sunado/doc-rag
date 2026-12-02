@@ -480,3 +480,96 @@ def test_harrier_prefix_header_repeating_table_chunker_and_nondestructive_kg(tmp
     for ch in chunks:
         assert "| City | 2023 | 2024 |" in ch.content
         assert "| --- | --- | --- |" in ch.content
+
+
+def test_auto_enable_linked_graph_only_after_link_and_reset_on_reindex(tmp_path: Path) -> None:
+    from doc_rag.config import AppConfig, EmbeddingConfig, SearchConfig
+    from doc_rag.kg.linker import KnowledgeGraphLinker
+    from doc_rag.models import EntityItem, RelationItem
+
+    db_path = tmp_path / "kg.db"
+    emb = EmbeddingClient(EmbeddingConfig(provider="hash", dimension=64))
+    src = tmp_path / "guide.md"
+    md = '<!-- doc_rag:loc label="Page 1" -->\n# Guide\n\nJapan National Tourism Organization (JNTO) publishes the Travel Handbook.\n'
+    src.write_text(md, encoding="utf-8")
+    chunks = chunk_markdown_document(md, source_path=src, chunk_size=500, chunk_overlap=50)
+    chunk_vecs = emb.embed_texts([c.content for c in chunks])
+    ents = [
+        EntityItem(name="JNTO", entity_type="ORG"),
+        EntityItem(name="Travel Handbook", entity_type="PRODUCT"),
+    ]
+    rels = [RelationItem(source="Travel Handbook", target="JNTO", relation_type="PUBLISHED_BY")]
+    ent_vecs = {e.normalized_name: emb.embed_one(e.name) for e in ents}
+
+    with KnowledgeGraphStore(db_path=db_path, embedding_dim=64) as store:
+        # 1) Freshly indexed (NOT linked): graph must stay disabled under default SearchConfig
+        store.upsert_document(
+            file_path=str(src),
+            file_name=src.name,
+            file_ext=".md",
+            file_hash="h1",
+            file_size=len(md),
+            mtime=1.0,
+            temp_md_path=str(src),
+            chunks=chunks,
+            chunk_embeddings=chunk_vecs,
+            chunk_entities=[ents],
+            chunk_relations=[rels],
+            entity_embeddings=ent_vecs,
+        )
+        default_engine = HybridSearchEngine(store=store, embedding_client=emb, config=SearchConfig())
+        assert default_engine._effective_graph_weight() == 0.0
+        hits_unlinked, triples_unlinked = default_engine.retrieve("JNTO Travel Handbook")
+        assert hits_unlinked and all(h.graph_rank is None for h in hits_unlinked)
+        assert triples_unlinked == []
+
+        # 2) Run Stage-2 `link`: graph auto-enables at `linked_graph_weight` (0.15)
+        cfg = AppConfig()
+        cfg.paths.db_path = db_path
+        cfg.embedding = EmbeddingConfig(provider="hash", dimension=64)
+        cfg.linking.backend = "heuristic"
+        with KnowledgeGraphLinker(cfg, store=store, embedding_client=emb) as linker:
+            summary = linker.link_database(force=True)
+            assert summary.documents_linked == 1
+
+        assert store.get_meta_value("kg_linker_backend") == "heuristic"
+        assert default_engine._effective_graph_weight() == 0.15
+        hits_linked, _triples_linked = default_engine.retrieve("JNTO Travel Handbook")
+        assert hits_linked and any(h.graph_rank is not None for h in hits_linked)
+
+        # 3) Explicit opt-out (`auto_enable_linked_graph=False`) disables KG even on linked DB
+        opt_out = HybridSearchEngine(
+            store=store,
+            embedding_client=emb,
+            config=SearchConfig(graph_weight=0.0, auto_enable_linked_graph=False),
+        )
+        assert opt_out._effective_graph_weight() == 0.0
+        hits_off, triples_off = opt_out.retrieve("JNTO Travel Handbook")
+        assert hits_off and all(h.graph_rank is None for h in hits_off)
+        assert triples_off == []
+
+        # 4) Explicit `graph_weight > 0` overrides `linked_graph_weight`
+        override = HybridSearchEngine(
+            store=store,
+            embedding_client=emb,
+            config=SearchConfig(graph_weight=0.30),
+        )
+        assert override._effective_graph_weight() == 0.30
+
+        # 5) Re-indexing the document via Stage-1 `upsert_document` clears stale link metadata
+        store.upsert_document(
+            file_path=str(src),
+            file_name=src.name,
+            file_ext=".md",
+            file_hash="h2",
+            file_size=len(md),
+            mtime=2.0,
+            temp_md_path=str(src),
+            chunks=chunks,
+            chunk_embeddings=chunk_vecs,
+            chunk_entities=[ents],
+            chunk_relations=[rels],
+            entity_embeddings=ent_vecs,
+        )
+        assert store.get_meta_value("kg_linker_backend") == ""
+        assert default_engine._effective_graph_weight() == 0.0

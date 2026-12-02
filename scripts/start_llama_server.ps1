@@ -21,7 +21,8 @@ param(
     [int]$Parallel = 0,
     [int]$EmbedCtxSize = 0,
     [int]$EmbedParallel = 0,
-    [int]$EmbedUbatch = 512,
+    [int]$EmbedUbatch = 2048,
+    [string]$EmbedPooling = "",
     [ValidateSet("on", "off", "auto")]
     [string]$FlashAttn = "on",
     [ValidateSet("off", "on", "auto")]
@@ -31,8 +32,8 @@ param(
     [string]$CudaVersion = "13",
     [string]$ModelRepo = "openbmb/MiniCPM5-2B-GGUF",
     [string]$ModelFile = "MiniCPM5-2B-Q4_K_M.gguf",
-    [string]$EmbedModelRepo = "nomic-ai/nomic-embed-text-v2-moe-GGUF",
-    [string]$EmbedModelFile = "nomic-embed-text-v2-moe.Q8_0.gguf",
+    [string]$EmbedModelRepo = "mykor/harrier-oss-v1-270m-GGUF",
+    [string]$EmbedModelFile = "harrier-oss-v1-270M-Q8_0.gguf",
     [switch]$Background
 )
 
@@ -178,14 +179,23 @@ $EffectiveCtxSize = if ($CtxSize -gt 0) { $CtxSize } elseif ($IsGpu) { 16384 } e
 $EffectiveCacheTypeK = if ($CacheTypeK) { $CacheTypeK } elseif ($IsGpu) { "q8_0" } else { "q4_0" }
 $EffectiveCacheTypeV = if ($CacheTypeV) { $CacheTypeV } elseif ($IsGpu) { "q8_0" } else { "q4_0" }
 $EffectiveEmbedParallel = if ($EmbedParallel -gt 0) { $EmbedParallel } elseif ($IsGpu) { 4 } else { 2 }
-$EffectiveEmbedCtxSize = if ($EmbedCtxSize -gt 0) { $EmbedCtxSize } elseif ($IsGpu) { 2048 } else { 1024 }
+$EffectiveEmbedCtxSize = if ($EmbedCtxSize -gt 0) { $EmbedCtxSize } elseif ($IsGpu) { 8192 } else { 4096 }
+$EffectiveEmbedPooling = if ($EmbedPooling) {
+    $EmbedPooling
+} elseif ($EmbedModelFile.ToLower().Contains("harrier") -or $EmbedModelFile.ToLower().Contains("qwen3")) {
+    "last"
+} elseif ($EmbedModelFile.ToLower().Contains("bge-m3") -or $EmbedModelFile.ToLower().Contains("bge_m3")) {
+    "cls"
+} else {
+    "mean"
+}
 
 $EmbedArgsList = @(
     "-m", $EmbedModelPath,
     "--host", $HostAddr,
     "--port", "$EmbedPort",
     "--embedding",
-    "--pooling", "mean",
+    "--pooling", "$EffectiveEmbedPooling",
     "-c", "$EffectiveEmbedCtxSize",
     "-b", "$EmbedUbatch",
     "-ub", "$EmbedUbatch",

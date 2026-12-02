@@ -65,7 +65,18 @@ class HybridSearchEngine:
             fts_results = self.store.search_fts_chunks(query, top_k=pool_k)
             fts_ranks = {cid: rank for rank, (cid, _score) in enumerate(fts_results, start=1)}
 
-        # 3) Optional Knowledge Graph search (skipped when graph_weight == 0 for low-latency Vector+FTS5)
+        # 3) Optional Knowledge Graph support (skipped when graph_weight == 0 for low-latency Vector+FTS5)
+        #    When combined with Vector/FTS, seeds from both the query and the top primary hits so KG
+        #    bridges across chunk boundaries without demoting strong Vector+FTS matches (`g = None`).
+        base_scores: dict[int, float] = {}
+        for cid in set(vec_ranks) | set(fts_ranks):
+            sc = 0.0
+            if cid in vec_ranks:
+                sc += self.config.vector_weight / (rrf_k + vec_ranks[cid])
+            if cid in fts_ranks:
+                sc += self.config.fts_weight / (rrf_k + fts_ranks[cid])
+            base_scores[cid] = sc
+
         graph_ranks: dict[int, int] = {}
         chunk_entity_names: dict[int, list[str]] = {}
         triples: list[dict[str, Any]] = []
@@ -96,6 +107,17 @@ class HybridSearchEngine:
                 seed_entities.append(eid)
                 seed_weights[eid] = max(0.15, sim * (0.9 / (1.0 + 0.1 * rank)))
 
+            # Chunk-seeded KG expansion: bridge entities from the top 3 Vector+FTS chunks across chunk limits
+            if base_scores and hasattr(self.store, "get_chunk_entities"):
+                top_primary_cids = sorted(base_scores.keys(), key=lambda c: base_scores[c], reverse=True)[:3]
+                for rank, eid in enumerate(self.store.get_chunk_entities(top_primary_cids, limit=6)):
+                    if eid in seen_eids:
+                        seed_weights[eid] = min(1.5, seed_weights[eid] + 0.25)
+                    else:
+                        seen_eids.add(eid)
+                        seed_entities.append(eid)
+                        seed_weights[eid] = 0.50 / (1.0 + 0.15 * rank)
+
             try:
                 graph_data = self.store.expand_graph(
                     seed_entities,
@@ -111,21 +133,30 @@ class HybridSearchEngine:
             chunk_entity_names = graph_data["chunk_entity_names"]
             triples = graph_data["triples"]
 
-        # 4) Weighted Reciprocal Rank Fusion (RRF)
+        # 4) Non-destructive KG-as-Support fusion (full KG ranking when Vector & FTS are both disabled)
         candidate_ids = set(vec_ranks) | set(fts_ranks) | set(graph_ranks)
         if not candidate_ids:
             return [], triples
 
+        has_primary = bool(base_scores)
         fused_scores: dict[int, float] = {}
         for cid in candidate_ids:
-            score = 0.0
-            if cid in vec_ranks:
-                score += self.config.vector_weight / (rrf_k + vec_ranks[cid])
-            if cid in fts_ranks:
-                score += self.config.fts_weight / (rrf_k + fts_ranks[cid])
+            if not has_primary:
+                # Pure `kg_only` mode
+                fused_scores[cid] = self.config.graph_weight / (rrf_k + graph_ranks[cid]) if cid in graph_ranks else 0.0
+                continue
+
+            base = base_scores.get(cid, 0.0)
             if cid in graph_ranks:
-                score += self.config.graph_weight / (rrf_k + graph_ranks[cid])
-            fused_scores[cid] = score
+                if base > 0.0:
+                    # Bounded tie-breaker/corroboration bonus: supports Vector+FTS without overriding v=1,f=1
+                    kg_bonus = (0.25 * self.config.graph_weight) / (rrf_k + graph_ranks[cid])
+                else:
+                    # KG-only cross-chunk bridge candidate (can fill tail slots without displacing top primary hits)
+                    kg_bonus = (0.45 * self.config.graph_weight) / (rrf_k + graph_ranks[cid])
+                fused_scores[cid] = base + kg_bonus
+            else:
+                fused_scores[cid] = base
 
         top_ids = sorted(candidate_ids, key=lambda cid: fused_scores[cid], reverse=True)[:k]
         chunk_rows = self.store.get_chunks_by_ids(top_ids)
@@ -183,13 +214,21 @@ class HybridSearchEngine:
                 graph_context=triples,
             )
 
+        max_ctx_chars = max(2000, int(getattr(self.config, "max_context_chars", 10000)))
         context_blocks: list[str] = []
+        used_chars = 0
         for idx, hit in enumerate(hits, start=1):
-            context_blocks.append(
+            remaining = max_ctx_chars - used_chars
+            if remaining <= 200 and context_blocks:
+                break
+            excerpt = hit.content[: max(200, remaining)]
+            block = (
                 f"[{idx}] File: {hit.file_path}\n"
                 f"Position: {hit.position_label}\n"
-                f"Content:\n{hit.content}\n"
+                f"Content:\n{excerpt}\n"
             )
+            context_blocks.append(block)
+            used_chars += len(block)
 
         kg_lines = [
             f"- ({t['source']}) --[{t['relation']}]--> ({t['target']})"

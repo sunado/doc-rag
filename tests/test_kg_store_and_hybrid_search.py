@@ -454,3 +454,29 @@ def test_japanese_heuristic_kg_rules_fts_and_custom_language_config(tmp_path: Pa
         assert "ignoredtoken" not in custom_map
     finally:
         clear_language_rule_cache()
+
+
+def test_harrier_prefix_header_repeating_table_chunker_and_nondestructive_kg(tmp_path: Path) -> None:
+    from doc_rag.llm.client import _prepare_embedding_inputs
+
+    # 1) Harrier / Qwen3 query prefix applied only to queries, not documents
+    q_in = _prepare_embedding_inputs("harrier-oss-v1-270m", ["訪日外国人流動データ"], is_query=True)
+    d_in = _prepare_embedding_inputs("harrier-oss-v1-270m", ["訪日外国人流動データ"], is_query=False)
+    assert q_in[0].startswith("Instruct:") and "Query: 訪日外国人流動データ" in q_in[0]
+    assert d_in[0] == "訪日外国人流動データ"
+
+    # 2) Header-repeating table chunking preserves column header row across split chunks
+    table_lines = [
+        '<!-- doc_rag:loc label="Page 1" -->',
+        "### Table 1",
+        "| City | 2023 | 2024 |",
+        "| --- | --- | --- |",
+    ] + [f"| City_{i:02d} | {i * 10} | {i * 20} |" for i in range(1, 25)]
+    md = "\n".join(table_lines) + "\n"
+    src = tmp_path / "tbl.md"
+    src.write_text(md, encoding="utf-8")
+    chunks = chunk_markdown_document(md, source_path=src, chunk_size=260, chunk_overlap=40)
+    assert len(chunks) >= 3
+    for ch in chunks:
+        assert "| City | 2023 | 2024 |" in ch.content
+        assert "| --- | --- | --- |" in ch.content

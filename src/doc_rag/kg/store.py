@@ -979,6 +979,26 @@ class KnowledgeGraphStore:
             "chunk_entity_names": chunk_entity_names,
         }
 
+    def get_chunk_entities(self, chunk_ids: list[int], limit: int = 10) -> list[int]:
+        """Return most-specific (lowest document-frequency) entity IDs linked to `chunk_ids`."""
+        if not chunk_ids:
+            return []
+        placeholders = ",".join("?" for _ in chunk_ids)
+        rows = self.conn.execute(
+            f"""
+            SELECT ce.entity_id,
+                   COUNT(DISTINCT ce.chunk_id) AS hit_cnt,
+                   (SELECT COUNT(*) FROM chunk_entities ce2 WHERE ce2.entity_id = ce.entity_id) AS df
+            FROM chunk_entities ce
+            WHERE ce.chunk_id IN ({placeholders})
+            GROUP BY ce.entity_id
+            ORDER BY hit_cnt DESC, df ASC
+            LIMIT ?
+            """,
+            chunk_ids + [limit],
+        ).fetchall()
+        return [int(r["entity_id"]) for r in rows]
+
     def get_chunks_by_ids(self, chunk_ids: list[int]) -> dict[int, dict[str, Any]]:
         if not chunk_ids:
             return {}

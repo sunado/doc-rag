@@ -9,15 +9,31 @@ from doc_rag.converters.base import LOC_MARKER_RE, normalize_file_path
 from doc_rag.models import ChunkRecord, SourcePosition
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+
+
+def _is_md_table_line(stripped: str) -> bool:
+    return stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2
+
+
+def _is_md_table_sep_line(stripped: str) -> bool:
+    if not _is_md_table_line(stripped):
+        return False
+    cells = [c.strip() for c in stripped.strip("|").split("|")]
+    return bool(cells) and all(_TABLE_SEP_CELL_RE.match(c) for c in cells if c) and any("-" in c for c in cells)
 
 
 def chunk_markdown_document(
     markdown: str,
     source_path: Path,
-    chunk_size: int = 600,
-    chunk_overlap: int = 100,
+    chunk_size: int = 2000,
+    chunk_overlap: int = 250,
 ) -> list[ChunkRecord]:
-    """Split converted Markdown into overlapping chunks with exact positional metadata."""
+    """Split converted Markdown into overlapping chunks with exact positional metadata.
+
+    Preserves Markdown table headers across split chunks so continuation chunks remain
+    self-contained for vector, FTS, KG, and LLM table queries.
+    """
     file_path_str = normalize_file_path(source_path)
     file_name = source_path.name
     is_plain_text_source = source_path.suffix.lower() in {".txt", ".md"}
@@ -26,7 +42,7 @@ def chunk_markdown_document(
     if not lines:
         return []
 
-    # Build line metadata: (1-based line_no, char_start, char_end, text, page_or_sheet, section_title, is_marker)
+    # Build line metadata: (1-based line_no, char_start, char_end, text, page_or_sheet, section_title)
     line_records: list[dict[str, object]] = []
     cur_loc = "Document"
     cur_section = ""
@@ -57,26 +73,58 @@ def chunk_markdown_document(
                 "char_start": line_start,
                 "char_end": line_end,
                 "text": raw_line,
+                "stripped": stripped,
                 "loc": cur_loc,
                 "section": cur_section,
+                "table_header": "",
             }
         )
 
     if not line_records:
         return []
 
-    # Group contiguous lines by (loc, section) so chunks don't blindly mix unrelated pages/sheets
-    # while still allowing packing small sections up to chunk_size if they share the same loc.
-    chunks: list[ChunkRecord] = []
+    # Annotate contiguous GFM table data rows with their active header + separator block
     n = len(line_records)
+    active_table_header = ""
+    active_table_loc = ""
+    i = 0
+    while i < n:
+        st = str(line_records[i]["stripped"])
+        loc = str(line_records[i]["loc"])
+        if loc != active_table_loc:
+            active_table_header = ""
+            active_table_loc = loc
+        if (
+            i + 1 < n
+            and _is_md_table_line(st)
+            and str(line_records[i + 1]["loc"]) == loc
+            and _is_md_table_sep_line(str(line_records[i + 1]["stripped"]))
+        ):
+            hdr_block = f"{str(line_records[i]['text']).rstrip()}\n{str(line_records[i + 1]['text']).rstrip()}\n"
+            active_table_header = hdr_block
+            active_table_loc = loc
+            i += 2
+            continue
+        if active_table_header and _is_md_table_line(st) and not _is_md_table_sep_line(st):
+            line_records[i]["table_header"] = active_table_header
+        else:
+            active_table_header = ""
+        i += 1
+
+    # Group contiguous lines by loc up to chunk_size, repeating table headers on split table chunks
+    chunks: list[ChunkRecord] = []
     idx = 0
     chunk_index = 0
 
     while idx < n:
         start_idx = idx
         first_loc = str(line_records[start_idx]["loc"])
+        start_table_hdr = str(line_records[start_idx]["table_header"])
         buf_parts: list[str] = []
         buf_len = 0
+        if start_table_hdr:
+            buf_parts.append(start_table_hdr)
+            buf_len += len(start_table_hdr)
         last_idx = start_idx
 
         while idx < n:
@@ -84,11 +132,18 @@ def chunk_markdown_document(
             rec_loc = str(rec["loc"])
             rec_text = str(rec["text"])
 
-            # Flush when moving to a new page/sheet if we already collected content
-            if buf_parts and rec_loc != first_loc:
+            # Flush when moving to a new page/sheet if we already collected real content
+            if idx > start_idx and rec_loc != first_loc:
                 break
 
-            if buf_parts and (buf_len + len(rec_text) > chunk_size):
+            if idx > start_idx and (buf_len + len(rec_text) > chunk_size):
+                # Avoid stranding a table header + separator at the very end of a chunk with 0 data rows
+                prev_st = str(line_records[idx - 1]["stripped"])
+                if _is_md_table_sep_line(prev_st) and _is_md_table_line(str(rec["stripped"])):
+                    buf_parts.append(rec_text)
+                    buf_len += len(rec_text)
+                    last_idx = idx
+                    idx += 1
                 break
 
             buf_parts.append(rec_text)
@@ -100,7 +155,6 @@ def chunk_markdown_document(
         if content:
             start_rec = line_records[start_idx]
             end_rec = line_records[last_idx]
-            # Pick the most specific non-empty section title inside this chunk
             section_title = str(start_rec["section"])
             if not section_title:
                 for k in range(start_idx, last_idx + 1):
@@ -128,13 +182,15 @@ def chunk_markdown_document(
             )
             chunk_index += 1
 
-        # Advance with character overlap within the same page/sheet
+        # Advance with character overlap within the same page/sheet (skip overlap inside pure split tables
+        # so rows aren't duplicated unnecessarily while headers are cleanly repeated)
         if idx >= n:
             break
         if str(line_records[idx]["loc"]) != first_loc or chunk_overlap <= 0:
             continue
+        if str(line_records[idx]["table_header"]):
+            continue
 
-        # Walk back from `idx` until we cover `chunk_overlap` chars (never stepping back to start_idx)
         overlap_chars = 0
         back_idx = idx
         while back_idx > start_idx + 1 and overlap_chars < chunk_overlap:

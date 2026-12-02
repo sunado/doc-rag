@@ -371,12 +371,38 @@ def hash_embed(text: str, dimension: int) -> list[float]:
 
 _NOMIC_PREFIXES = ("search_query:", "search_document:", "clustering:", "classification:")
 _E5_PREFIXES = ("query:", "passage:")
+_INSTRUCT_QUERY_PREFIX = (
+    "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+)
 _LLAMA_EMBED_BATCH_SIZE = 32
+
+_KNOWN_EMBED_DIMS: tuple[tuple[str, int], ...] = (
+    ("harrier-oss-v1-270m", 640),
+    ("harrier-oss-v1-0.6b", 1024),
+    ("qwen3-embedding-0.6b", 1024),
+    ("qwen3-embedding-4b", 2560),
+    ("bge-m3", 1024),
+    ("embeddinggemma", 768),
+    ("nomic-embed-text", 768),
+)
 
 
 def _prepare_embedding_inputs(model_name: str, texts: list[str], *, is_query: bool = False) -> list[str]:
     """Apply required asymmetric task prefixes for retrieval embedding models."""
     model_low = (model_name or "").lower()
+    if "harrier" in model_low or "qwen3-embedding" in model_low or "qwen3_embedding" in model_low:
+        if is_query:
+            return [
+                t if t.lstrip().startswith("Instruct:") else f"{_INSTRUCT_QUERY_PREFIX}{t}"
+                for t in texts
+            ]
+        return texts
+    if "embeddinggemma" in model_low:
+        prefix = "task: search result | query: " if is_query else "title: none | text: "
+        return [
+            t if t.lstrip().startswith(("task:", "title:")) else f"{prefix}{t}"
+            for t in texts
+        ]
     if "nomic" in model_low:
         prefix = "search_query: " if is_query else "search_document: "
         return [
@@ -453,11 +479,27 @@ class EmbeddingClient:
         return self.config.model
 
     def resolve_dimension(self) -> int:
-        """Return the native dimension for the configured embedding model when known."""
+        """Return the native dimension for the configured embedding model when known or probed."""
         if self.config.provider == "fastembed":
             native = _resolve_fastembed_dimension(self.config.fastembed_model)
             if native is not None:
                 return native
+        if self.config.provider == "llama-server":
+            # Live probe guarantees exact match with whatever GGUF is actually loaded on :9993
+            try:
+                url = f"{self.config.base_url.rstrip('/')}/embeddings"
+                headers = {"Content-Type": "application/json"}
+                if self.config.api_key:
+                    headers["Authorization"] = f"Bearer {self.config.api_key}"
+                vecs = self._post_llama_embeddings(url, headers, ["dimension probe"])
+                if vecs and len(vecs[0]) > 0:
+                    return len(vecs[0])
+            except Exception:
+                pass
+            model_low = (self.config.model or "").lower()
+            for key, dim in _KNOWN_EMBED_DIMS:
+                if key in model_low:
+                    return dim
         return self.config.dimension
 
     def close(self) -> None:
@@ -535,24 +577,50 @@ class EmbeddingClient:
         headers: dict[str, str],
         text: str,
     ) -> list[float]:
-        candidate = text
+        """Embed an oversized chunk via overlapping sub-window mean-pooling (preserves tail text)."""
+        try:
+            return self._post_llama_embeddings(url, headers, [text])[0]
+        except httpx.HTTPStatusError as exc:
+            if not _is_context_overflow_error(exc) or len(text) <= 128:
+                raise
+
+        # Shrink window size until a slice fits, then mean-pool overlapping windows across the full chunk
+        win_len = max(128, int(len(text) * 0.65))
         for _ in range(8):
             try:
-                return self._post_llama_embeddings(url, headers, [candidate])[0]
+                first_vec = self._post_llama_embeddings(url, headers, [text[:win_len]])[0]
             except httpx.HTTPStatusError as exc:
-                if not _is_context_overflow_error(exc) or len(candidate) <= 128:
+                if not _is_context_overflow_error(exc) or win_len <= 128:
                     raise
-                next_len = max(128, int(len(candidate) * 0.72))
-                if next_len >= len(candidate):
-                    raise
-                logger.debug(
-                    "Truncating oversized embedding input from %d to %d chars for %s.",
-                    len(candidate),
-                    next_len,
-                    self.config.model,
-                )
-                candidate = candidate[:next_len]
-        return self._post_llama_embeddings(url, headers, [candidate])[0]
+                win_len = max(128, int(win_len * 0.72))
+                continue
+
+            if win_len >= len(text):
+                return first_vec
+
+            overlap = min(120, win_len // 5)
+            step = max(64, win_len - overlap)
+            windows = [text[pos : pos + win_len] for pos in range(step, len(text), step) if text[pos : pos + win_len].strip()]
+            vecs: list[list[float]] = [first_vec]
+            for w in windows[:8]:
+                try:
+                    vecs.append(self._post_llama_embeddings(url, headers, [w])[0])
+                except httpx.HTTPStatusError as w_exc:
+                    if _is_context_overflow_error(w_exc):
+                        vecs.append(self._post_llama_embeddings(url, headers, [w[: max(128, int(len(w) * 0.7))]])[0])
+                    else:
+                        raise
+            dim = len(vecs[0])
+            mean_vec = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
+            logger.debug(
+                "Mean-pooled %d sub-windows (win=%d chars) for oversized %d-char input on %s.",
+                len(vecs),
+                win_len,
+                len(text),
+                self.config.model,
+            )
+            return mean_vec
+        return self._post_llama_embeddings(url, headers, [text[:128]])[0]
 
     def _embed_with_llama_server(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
         url = f"{self.config.base_url.rstrip('/')}/embeddings"

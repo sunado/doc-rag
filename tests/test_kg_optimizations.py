@@ -429,6 +429,7 @@ def test_estimator_reflects_kg_optimizations(tmp_path: Path) -> None:
     cfg_unopt.apply_target_sibling_layout(docs_dir)
     cfg_unopt.embedding.provider = "hash"
     cfg_unopt.ocr.enabled = False
+    cfg_unopt.indexing.chunk_size = 600
     cfg_unopt.indexing.extract_kg_with_llm = True
     cfg_unopt.indexing.kg_batch_chars = 0
     cfg_unopt.indexing.kg_compact_schema = False
@@ -439,6 +440,7 @@ def test_estimator_reflects_kg_optimizations(tmp_path: Path) -> None:
     cfg_opt.apply_target_sibling_layout(docs_dir)
     cfg_opt.embedding.provider = "hash"
     cfg_opt.ocr.enabled = False
+    cfg_opt.indexing.chunk_size = 600
     cfg_opt.indexing.extract_kg_with_llm = True
 
     est_unopt = estimate_index_time(docs_dir, cfg_unopt, probe=False)

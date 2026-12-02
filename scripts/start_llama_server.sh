@@ -64,23 +64,32 @@ if [ "$MODE" = "cuda" ] || [ "$MODE" = "vulkan" ]; then
   CACHE_TYPE_K="${CACHE_TYPE_K:-q8_0}"
   CACHE_TYPE_V="${CACHE_TYPE_V:-q8_0}"
   EMBED_PARALLEL="${EMBED_PARALLEL:-4}"
-  EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-2048}"
+  EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-8192}"
 else
   PARALLEL="${PARALLEL:-1}"
   CTX_SIZE="${CTX_SIZE:-8192}"
   CACHE_TYPE_K="${CACHE_TYPE_K:-q4_0}"
   CACHE_TYPE_V="${CACHE_TYPE_V:-q4_0}"
   EMBED_PARALLEL="${EMBED_PARALLEL:-2}"
-  EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-1024}"
+  EMBED_CTX_SIZE="${EMBED_CTX_SIZE:-4096}"
 fi
-EMBED_UBATCH="${EMBED_UBATCH:-512}"
+EMBED_UBATCH="${EMBED_UBATCH:-2048}"
 FLASH_ATTN="${FLASH_ATTN:-on}"
 CUDA_VERSION="${CUDA_VERSION:-13}"
 MODEL_DIR="${MODEL_DIR:-$PROJECT_ROOT/models}"
 MODEL_REPO="${MODEL_REPO:-openbmb/MiniCPM5-2B-GGUF}"
 MODEL_FILE="${MODEL_FILE:-MiniCPM5-2B-Q4_K_M.gguf}"
-EMBED_MODEL_REPO="${EMBED_MODEL_REPO:-nomic-ai/nomic-embed-text-v2-moe-GGUF}"
-EMBED_MODEL_FILE="${EMBED_MODEL_FILE:-nomic-embed-text-v2-moe.Q8_0.gguf}"
+EMBED_MODEL_REPO="${EMBED_MODEL_REPO:-mykor/harrier-oss-v1-270m-GGUF}"
+EMBED_MODEL_FILE="${EMBED_MODEL_FILE:-harrier-oss-v1-270M-Q8_0.gguf}"
+# Auto-select pooling by embedding architecture (override with EMBED_POOLING=last|cls|mean)
+if [ -z "${EMBED_POOLING:-}" ]; then
+  _emb_low="$(echo "$EMBED_MODEL_FILE" | tr '[:upper:]' '[:lower:]')"
+  case "$_emb_low" in
+    *harrier*|*qwen3*) EMBED_POOLING="last" ;;
+    *bge-m3*|*bge_m3*) EMBED_POOLING="cls" ;;
+    *) EMBED_POOLING="mean" ;;
+  esac
+fi
 LLAMA_DIR="${LLAMA_DIR:-$PROJECT_ROOT/.tools/llama.cpp}"
 LOG_FILE="${LOG_FILE:-$PROJECT_ROOT/.tools/llama-server.log}"
 PID_FILE="${PID_FILE:-$PROJECT_ROOT/.tools/llama-server.pid}"
@@ -422,7 +431,7 @@ EMBED_CMD=(
   --host "$HOST"
   --port "$EMBED_PORT"
   --embedding
-  --pooling mean
+  --pooling "$EMBED_POOLING"
   -c "$EMBED_CTX_SIZE"
   -b "$EMBED_UBATCH"
   -ub "$EMBED_UBATCH"

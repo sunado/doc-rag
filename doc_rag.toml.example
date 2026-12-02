@@ -147,6 +147,9 @@ auto_enable_linked_graph = true
 linked_graph_weight = 0.15
 graph_hops = 1
 rrf_k = 60
+# Compact / MCP query-focused snippet size (chars) and post-synthesis citation preview size
+snippet_chars = 380
+citation_preview_chars = 160
 
 [mcp]
 transport = "stdio"

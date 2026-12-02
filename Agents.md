@@ -190,7 +190,7 @@ WAL mode + foreign keys enabled; `SCHEMA_VERSION = "1"`.
 
 ### 3.6 MCP Server (`mcp_server.py`)
 Supports both `mcp >= 2.0` (`MCPServer`) and `mcp 1.x` (`FastMCP`). Exposes 6 tools:
-1. `hybrid_search(query, top_k=8, synthesize_answer=True)`
+1. `hybrid_search(query, top_k=5, synthesize_answer=False, include_full_content=False, snippet_chars=None)` — defaults to token-lean, query-focused snippets (`380` chars, GFM table-header preserving) with zero local LLM latency; when `synthesize_answer=True`, returns the synthesized answer plus short citation previews (`160` chars) without duplicating full chunks
 2. `search_knowledge_graph(entity_query, hops=1)`
 3. `get_chunk_context(chunk_id, window=1)`
 4. `list_indexed_documents()`

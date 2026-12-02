@@ -146,6 +146,32 @@ class SearchHit:
             "content": self.content,
         }
 
+    def to_compact_dict(
+        self,
+        *,
+        snippet: str | None = None,
+        max_snippet_chars: int = 380,
+        include_content: bool = False,
+    ) -> dict[str, Any]:
+        """Return a token-efficient flat representation with a query-focused snippet (or full content)."""
+        item: dict[str, Any] = {
+            "chunk_id": self.chunk_id,
+            "file_name": self.file_name,
+            "file_path": self.file_path,
+            "position": self.position_label,
+            "score": round(self.score, 6),
+        }
+        if include_content:
+            item["content"] = self.content
+            return item
+
+        raw_clean = self.content.strip()
+        snip = (snippet if snippet is not None else raw_clean[:max_snippet_chars]).strip()
+        item["snippet"] = snip
+        if len(snip) < len(raw_clean):
+            item["truncated"] = True
+        return item
+
 
 @dataclass(slots=True)
 class HybridSearchResponse:
@@ -153,6 +179,7 @@ class HybridSearchResponse:
     answer: str
     hits: list[SearchHit] = field(default_factory=list)
     graph_context: list[dict[str, Any]] = field(default_factory=list)
+    synthesized: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -161,6 +188,68 @@ class HybridSearchResponse:
             "sources": [h.to_dict() for h in self.hits],
             "graph_context": self.graph_context,
         }
+
+    def to_compact_dict(
+        self,
+        *,
+        snippet_chars: int = 380,
+        citation_preview_chars: int = 160,
+        include_full_content: bool = False,
+        max_graph_triples: int = 6,
+    ) -> dict[str, Any]:
+        """Return a token-lean payload designed for MCP / AI assistants.
+
+        - Without LLM synthesis (`synthesized=False`): omits redundant extractive boilerplate and
+          returns query-focused snippets (`snippet_chars`) per hit; callers fetch full text on
+          demand via `get_chunk_context(chunk_id)`.
+        - With LLM synthesis (`synthesized=True`): returns the synthesized `answer` plus short
+          citation previews (`citation_preview_chars`) instead of duplicating full 2,000-char chunks.
+        """
+        from doc_rag.search.snippet import extract_query_snippet
+
+        preview_budget = citation_preview_chars if self.synthesized else snippet_chars
+        sources: list[dict[str, Any]] = []
+        for hit in self.hits:
+            if include_full_content:
+                sources.append(hit.to_compact_dict(include_content=True))
+            else:
+                snip = extract_query_snippet(hit.content, self.query, max_chars=preview_budget)
+                sources.append(
+                    hit.to_compact_dict(
+                        snippet=snip,
+                        max_snippet_chars=preview_budget,
+                        include_content=False,
+                    )
+                )
+
+        compact_triples: list[str] = []
+        seen_triples: set[tuple[str, str, str]] = set()
+        for t in self.graph_context:
+            src = str(t.get("source", "")).strip()
+            rel = str(t.get("relation", "")).strip()
+            tgt = str(t.get("target", "")).strip()
+            if not (src and rel and tgt):
+                continue
+            key = (src.lower(), rel.upper(), tgt.lower())
+            if key in seen_triples:
+                continue
+            seen_triples.add(key)
+            compact_triples.append(f"{src} --[{rel}]--> {tgt}")
+            if len(compact_triples) >= max(0, max_graph_triples):
+                break
+
+        out: dict[str, Any] = {"query": self.query}
+        if self.synthesized:
+            out["answer"] = self.answer
+            out["synthesized"] = True
+        elif not self.hits and self.answer:
+            out["answer"] = self.answer
+        out["sources"] = sources
+        if compact_triples:
+            out["graph_context"] = compact_triples
+        if not include_full_content and any(s.get("truncated") for s in sources):
+            out["hint"] = "Call get_chunk_context(chunk_id) to read the full text of any truncated source."
+        return out
 
 
 @dataclass(slots=True)

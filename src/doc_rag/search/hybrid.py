@@ -259,6 +259,7 @@ class HybridSearchEngine:
             user_prompt += "Knowledge Graph Relations:\n" + "\n".join(kg_lines) + "\n\n"
         user_prompt += "Retrieved Document Excerpts:\n\n" + "\n---\n".join(context_blocks)
 
+        synthesized = False
         try:
             resp = self.llm_client.chat(
                 messages=[
@@ -268,7 +269,9 @@ class HybridSearchEngine:
                 temperature=0.1,
             )
             answer = (resp.content or "").strip()
-            if not answer:
+            if answer:
+                synthesized = True
+            else:
                 answer = self._extractive_fallback_answer(hits)
         except Exception as exc:
             logger.warning("LLM answer synthesis unavailable (%s); returning extractive sources.", exc)
@@ -279,6 +282,7 @@ class HybridSearchEngine:
             answer=answer,
             hits=hits,
             graph_context=triples,
+            synthesized=synthesized,
         )
 
     @staticmethod

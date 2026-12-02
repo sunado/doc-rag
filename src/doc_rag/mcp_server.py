@@ -20,6 +20,7 @@ from doc_rag.kg.store import KnowledgeGraphStore
 from doc_rag.llm.client import EmbeddingClient, LLMClient
 from doc_rag.ocr.paddle_ocr import PaddleOCRService
 from doc_rag.search.hybrid import HybridSearchEngine
+from doc_rag.search.snippet import extract_query_snippet
 
 
 def create_mcp_server(config: AppConfig) -> Any:
@@ -40,10 +41,24 @@ def create_mcp_server(config: AppConfig) -> Any:
     @mcp.tool()
     def hybrid_search(
         query: str,
-        top_k: int = 8,
-        synthesize_answer: bool = True,
+        top_k: int = 5,
+        synthesize_answer: bool = False,
+        include_full_content: bool = False,
+        snippet_chars: int | None = None,
     ) -> dict[str, Any]:
-        """Hybrid search (sqlite-vec vector + FTS5 BM25 + Knowledge Graph) returning answer, file location, and position in file."""
+        """Hybrid search (sqlite-vec vector + FTS5 BM25 + Knowledge Graph) returning compact query-focused snippets, exact file locations, and positions.
+
+        Defaults to fast snippet-only retrieval (`synthesize_answer=False`, `top_k=5`) so each query
+        stays low-latency and token-efficient (similar to web search); call `get_chunk_context(chunk_id)`
+        to read the full text of specific hits. Set `synthesize_answer=True` to generate a local-LLM
+        answer with compact citation stubs (without duplicating full chunks), or `include_full_content=True`
+        to return full chunk text inline.
+        """
+        eff_snippet_chars = (
+            max(80, min(4000, int(snippet_chars)))
+            if snippet_chars is not None
+            else config.search.snippet_chars
+        )
         with _open_store() as store:
             emb = EmbeddingClient(config.embedding)
             llm = LLMClient(config.llm) if synthesize_answer else None
@@ -59,7 +74,11 @@ def create_mcp_server(config: AppConfig) -> Any:
                     top_k=top_k,
                     synthesize_answer=synthesize_answer,
                 )
-                return result.to_dict()
+                return result.to_compact_dict(
+                    snippet_chars=eff_snippet_chars,
+                    citation_preview_chars=config.search.citation_preview_chars,
+                    include_full_content=include_full_content,
+                )
             finally:
                 emb.close()
                 if llm is not None:
@@ -79,7 +98,7 @@ def create_mcp_server(config: AppConfig) -> Any:
                             seed_ids.append(eid)
 
                 graph = store.expand_graph(seed_ids, hops=max(1, min(3, hops)))
-                chunk_ids = list(graph["chunk_scores"].keys())[:10]
+                chunk_ids = list(graph["chunk_scores"].keys())[:6]
                 chunks = store.get_chunks_by_ids(chunk_ids)
                 locations = [
                     {
@@ -87,14 +106,14 @@ def create_mcp_server(config: AppConfig) -> Any:
                         "file_path": c["file_path"],
                         "file_name": c["file_name"],
                         "position": c["position_label"],
-                        "excerpt": c["content"][:350],
+                        "snippet": extract_query_snippet(c["content"], entity_query, max_chars=300),
                     }
                     for cid, c in chunks.items()
                 ]
                 return {
                     "query": entity_query,
-                    "entities": graph["entities"],
-                    "relations": graph["triples"],
+                    "entities": graph["entities"][:15],
+                    "relations": graph["triples"][:12],
                     "linked_locations": locations,
                 }
             finally:

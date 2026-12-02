@@ -197,6 +197,9 @@ class SearchConfig(BaseModel):
     graph_hops: int = 1
     rrf_k: int = 60
     max_context_chars: int = 10000
+    # Compact / MCP snippet sizes (query-centered extractive snippets vs short citation previews after LLM synthesis)
+    snippet_chars: int = 380
+    citation_preview_chars: int = 160
 
 
 class MCPConfig(BaseModel):
@@ -320,6 +323,8 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_SEARCH_GRAPH_WEIGHT": ("search", "graph_weight"),
         "DOC_RAG_SEARCH_AUTO_ENABLE_LINKED_GRAPH": ("search", "auto_enable_linked_graph"),
         "DOC_RAG_SEARCH_LINKED_GRAPH_WEIGHT": ("search", "linked_graph_weight"),
+        "DOC_RAG_SEARCH_SNIPPET_CHARS": ("search", "snippet_chars"),
+        "DOC_RAG_SEARCH_CITATION_PREVIEW_CHARS": ("search", "citation_preview_chars"),
     }
     for env_key, (section, field_name) in mapping.items():
         val = os.environ.get(env_key)

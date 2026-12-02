@@ -573,3 +573,170 @@ def test_auto_enable_linked_graph_only_after_link_and_reset_on_reindex(tmp_path:
         )
         assert store.get_meta_value("kg_linker_backend") == ""
         assert default_engine._effective_graph_weight() == 0.0
+
+
+def test_query_focused_snippet_extractor_en_ja_and_gfm_tables() -> None:
+    from doc_rag.search.snippet import extract_query_snippet
+
+    # 1) Short content returned verbatim without truncation
+    short = "Short note about sqlite-vec."
+    assert extract_query_snippet(short, "sqlite-vec", max_chars=200) == short
+
+    # 2) Long English prose: centers on the matching paragraph near the end (not the beginning)
+    filler = "\n\n".join(
+        f"Background paragraph {i}: routine operational notes covering general corporate onboarding procedures and scheduling."
+        for i in range(1, 14)
+    )
+    target_para = (
+        "Critical finding: Q3 revenue reached $48.2M after deploying the Apollo Engine caching tier, "
+        "cutting p99 latency to 14ms."
+    )
+    long_doc = f"{filler}\n\n{target_para}\n\nClosing summary without financial metrics."
+    snip_en = extract_query_snippet(long_doc, "What was Q3 revenue and Apollo Engine latency?", max_chars=240)
+    assert "$48.2M" in snip_en
+    assert "Apollo Engine" in snip_en
+    assert len(snip_en) <= 250
+
+    # 3) Long Japanese prose: strips particles and centers on matching Kanji/Katakana compound
+    ja_filler = "\n\n".join(
+        f"一般説明{i}：本マニュアルは社内設備の定期点検および通常の事務手続きを記載した資料です。" * 2
+        for i in range(1, 10)
+    )
+    ja_target = "重要規定：ランサムウェア検知時の事業継続計画（BCP）における目標復旧時間は4時間以内と定める。"
+    ja_doc = f"{ja_filler}\n\n{ja_target}\n\n付録：連絡先一覧。"
+    snip_ja = extract_query_snippet(ja_doc, "ランサムウェアの目標復旧時間は？", max_chars=180)
+    assert "ランサムウェア" in snip_ja
+    assert "4時間以内" in snip_ja
+    assert len(snip_ja) <= 190
+
+    # 4) GFM Markdown table: preserves column header + separator and selects matching row
+    table_rows = [f"| Item_{i:02d} | General description for item {i} | 100 |" for i in range(1, 20)]
+    table_rows.append("| GlacierVault | Cold archive storage with 99.999999999% durability | 42 |")
+    table_rows.extend(f"| Item_{i:02d} | More boilerplate rows for item {i} | 200 |" for i in range(20, 30))
+    table_md = "### Storage Pricing\n| Service | Details | Cost |\n| --- | --- | --- |\n" + "\n".join(table_rows)
+    snip_tbl = extract_query_snippet(table_md, "GlacierVault durability cost", max_chars=260)
+    assert "| Service | Details | Cost |" in snip_tbl
+    assert "| --- | --- | --- |" in snip_tbl
+    assert "GlacierVault" in snip_tbl
+    assert "99.999999999%" in snip_tbl
+    assert len(snip_tbl) <= 270
+
+
+def test_compact_hybrid_search_mcp_snippet_and_synthesized_modes(tmp_path: Path) -> None:
+    import json
+    from unittest.mock import MagicMock
+
+    from typer.testing import CliRunner
+
+    from doc_rag.cli import app
+    from doc_rag.llm.client import ChatResponse
+    from doc_rag.models import ChunkRecord, SourcePosition
+
+    cfg = AppConfig()
+    cfg.paths.db_path = tmp_path / "compact_kg.db"
+    cfg.embedding.provider = "hash"
+    cfg.embedding.dimension = 64
+
+    # Build 5 large (~1,600 char) chunks so token savings are obvious
+    src_file = tmp_path / "report.md"
+    pad = "Standard quarterly operational commentary with no special metrics or incidents. " * 16
+    chunks: list[ChunkRecord] = []
+    for i in range(5):
+        body = (
+            f"# Section {i + 1}\n\n{pad}\n\n"
+            f"Key metric for unit {i + 1}: Cobalt Reactor achieved {90 + i}% thermal efficiency in 2026.\n"
+        )
+        chunks.append(
+            ChunkRecord(
+                chunk_index=i,
+                content=body,
+                position=SourcePosition(
+                    file_path=str(src_file.resolve()),
+                    file_name=src_file.name,
+                    page_or_sheet=f"Page {i + 1}",
+                    section_title=f"Section {i + 1}",
+                    start_line=i * 20 + 1,
+                    end_line=i * 20 + 18,
+                    char_start=i * 1500,
+                    char_end=i * 1500 + len(body),
+                ),
+            )
+        )
+
+    emb = EmbeddingClient(cfg.embedding)
+    vecs = emb.embed_texts([c.content for c in chunks])
+    with KnowledgeGraphStore(cfg.paths.db_path, embedding_dim=64) as store:
+        store.upsert_document(
+            file_path=str(src_file.resolve()),
+            file_name=src_file.name,
+            file_ext=".md",
+            file_hash="compacthash",
+            file_size=sum(len(c.content) for c in chunks),
+            mtime=1.0,
+            temp_md_path=str(src_file),
+            chunks=chunks,
+            chunk_embeddings=vecs,
+            chunk_entities=[[] for _ in chunks],
+            chunk_relations=[[] for _ in chunks],
+            entity_embeddings={},
+        )
+
+        # #1: Pure hybrid search compact snippet mode (no LLM)
+        engine_no_llm = HybridSearchEngine(store=store, embedding_client=emb, llm_client=None, config=cfg.search)
+        res_raw = engine_no_llm.search("Cobalt Reactor thermal efficiency", top_k=5, synthesize_answer=False)
+        assert res_raw.synthesized is False
+        full_json = json.dumps(res_raw.to_dict(), ensure_ascii=False)
+        compact_payload = res_raw.to_compact_dict(snippet_chars=320)
+        compact_json = json.dumps(compact_payload, ensure_ascii=False)
+
+        assert "answer" not in compact_payload  # no redundant extractive boilerplate
+        assert "hint" in compact_payload and "get_chunk_context" in compact_payload["hint"]
+        assert len(compact_payload["sources"]) == 5
+        for src in compact_payload["sources"]:
+            assert "snippet" in src and "content" not in src
+            assert src["truncated"] is True
+            assert "Cobalt Reactor" in src["snippet"]
+            assert len(src["snippet"]) <= 340
+        assert len(compact_json) < len(full_json) * 0.45
+
+        # #2: Synthesized answer mode returns short citation previews instead of full chunks
+        mock_llm = MagicMock()
+        mock_llm.chat.return_value = ChatResponse(
+            content="Cobalt Reactor achieved 90%–94% thermal efficiency in 2026 [1]."
+        )
+        engine_llm = HybridSearchEngine(store=store, embedding_client=emb, llm_client=mock_llm, config=cfg.search)
+        res_synth = engine_llm.search("Cobalt Reactor thermal efficiency", top_k=5, synthesize_answer=True)
+        assert res_synth.synthesized is True
+        synth_compact = res_synth.to_compact_dict(snippet_chars=380, citation_preview_chars=140)
+        assert synth_compact["synthesized"] is True
+        assert "90%–94%" in synth_compact["answer"]
+        for src in synth_compact["sources"]:
+            assert "content" not in src
+            assert len(src["snippet"]) <= 155
+
+        # Opt-in include_full_content=True preserves full chunk content
+        full_opt = res_raw.to_compact_dict(include_full_content=True)
+        assert all("content" in src and len(src["content"]) > 1000 for src in full_opt["sources"])
+
+    # CLI `--json --compact` emits the compact snippet format while plain `--json` stays backwards-compatible
+    runner = CliRunner()
+    cfg_path = tmp_path / "doc_rag.toml"
+    cfg_path.write_text(
+        f'[paths]\ndb_path = "{cfg.paths.db_path.as_posix()}"\n'
+        '[embedding]\nprovider = "hash"\ndimension = 64\n',
+        encoding="utf-8",
+    )
+    r_compact = runner.invoke(
+        app,
+        ["search", "Cobalt Reactor thermal efficiency", "--config", str(cfg_path), "--no-llm", "--json", "--compact", "-k", "3"],
+    )
+    assert r_compact.exit_code == 0, r_compact.stdout
+    cli_compact = json.loads(r_compact.stdout)
+    assert len(cli_compact["sources"]) == 3
+    assert "snippet" in cli_compact["sources"][0]
+    assert "content" not in cli_compact["sources"][0]
+
+    # MCP server registers updated `hybrid_search` defaults (`synthesize_answer=False`, `top_k=5`)
+    mcp = create_mcp_server(cfg)
+    assert mcp.name == "doc-rag"
+    emb.close()

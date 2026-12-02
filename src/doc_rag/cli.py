@@ -28,7 +28,7 @@ from doc_rag.kg import KnowledgeGraphLinker, KnowledgeGraphStore
 from doc_rag.llm import EmbeddingClient, ImageOCRAgent, LLMClient
 from doc_rag.mcp_server import run_mcp_server
 from doc_rag.ocr import PaddleOCRService
-from doc_rag.search import HybridSearchEngine
+from doc_rag.search import HybridSearchEngine, extract_query_snippet
 from doc_rag.viewer import GraphDataService, run_viewer_server
 
 app = typer.Typer(
@@ -569,6 +569,7 @@ def _run_search(
     top_k: int,
     no_llm: bool,
     as_json: bool,
+    compact: bool = False,
 ) -> None:
     cfg = _load_cfg(config, target_folder=target, data_dir=data_dir, db_path=db, device=device)
     with KnowledgeGraphStore(cfg.paths.db_path, embedding_dim=cfg.embedding.dimension) as store:
@@ -593,7 +594,15 @@ def _run_search(
                 llm.close()
 
     if as_json:
-        console.print_json(json.dumps(result.to_dict(), ensure_ascii=False))
+        payload = (
+            result.to_compact_dict(
+                snippet_chars=cfg.search.snippet_chars,
+                citation_preview_chars=cfg.search.citation_preview_chars,
+            )
+            if compact
+            else result.to_dict()
+        )
+        console.print_json(json.dumps(payload, ensure_ascii=False))
         return
 
     console.print(Panel(result.answer, title="Answer", border_style="green"))
@@ -614,9 +623,7 @@ def _run_search(
                 sig_parts.append(f"fts#{hit.fts_rank}")
             if hit.graph_rank is not None:
                 sig_parts.append(f"kg#{hit.graph_rank}")
-            snippet = " ".join(hit.content.split())
-            if len(snippet) > 180:
-                snippet = snippet[:177] + "..."
+            snippet = extract_query_snippet(hit.content, query, max_chars=180)
             tbl.add_row(
                 str(idx),
                 hit.file_path,
@@ -645,9 +652,14 @@ def cmd_search(
     top_k: int = typer.Option(8, "--top-k", "-k", help="Number of ranked chunks to return."),
     no_llm: bool = typer.Option(False, "--no-llm", help="Skip LLM synthesis and return ranked evidence only."),
     as_json: bool = typer.Option(False, "--json", help="Emit structured JSON output."),
+    compact: bool = typer.Option(
+        False,
+        "--compact",
+        help="Emit token-lean query-focused snippets (or short citation stubs with LLM) in --json output.",
+    ),
 ) -> None:
     """Hybrid search (sqlite-vec + FTS5 + KG): returns Answer + File Location + Position in File."""
-    _run_search(query, config, target, data_dir, db, device, top_k, no_llm, as_json)
+    _run_search(query, config, target, data_dir, db, device, top_k, no_llm, as_json, compact)
 
 
 @app.command("hybrid-search")
@@ -661,9 +673,14 @@ def cmd_hybrid_search(
     top_k: int = typer.Option(8, "--top-k", "-k", help="Number of ranked chunks to return."),
     no_llm: bool = typer.Option(False, "--no-llm", help="Skip LLM synthesis and return ranked evidence only."),
     as_json: bool = typer.Option(False, "--json", help="Emit structured JSON output."),
+    compact: bool = typer.Option(
+        False,
+        "--compact",
+        help="Emit token-lean query-focused snippets (or short citation stubs with LLM) in --json output.",
+    ),
 ) -> None:
     """Alias for `search`: Hybrid search returning Answer + File Location + Position in File."""
-    _run_search(query, config, target, data_dir, db, device, top_k, no_llm, as_json)
+    _run_search(query, config, target, data_dir, db, device, top_k, no_llm, as_json, compact)
 
 
 @app.command("serve-mcp")
@@ -1045,6 +1062,8 @@ graph_weight = 0.0
 auto_enable_linked_graph = true
 linked_graph_weight = 0.15
 graph_hops = 1
+snippet_chars = 380
+citation_preview_chars = 160
 
 [mcp]
 transport = "stdio"

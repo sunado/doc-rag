@@ -25,14 +25,11 @@ Everything installs locally inside the repository (`.venv/`, `.tools/`, `models/
 
 **Linux:**
 ```bash
-# Installs local uv, creates .venv, installs doc-rag + RapidOCR + FastEmbed embedding model, and generates doc_rag.toml
+# Installs local uv, creates .venv, installs doc-rag + RapidOCR + FastEmbed + GLiNER2.5 (`doc_rag link`), and generates doc_rag.toml
 ./scripts/setup_rag.sh cpu     # or: ./scripts/setup_rag.sh cuda
 
-# Optional: install GLiNER2.5 for Stage-2 semantic KG linking (`doc_rag link`)
-# uv pip install -e ".[kg-gliner]"
-
-# Optional: use PaddleOCR instead of RapidOCR
-# OCR_ENGINE=paddleocr ./scripts/setup_rag.sh cpu
+# Optional: skip GLiNER2.5 Stage-2 KG linker install (`SKIP_KG_LINK=1`) or use PaddleOCR (`OCR_ENGINE=paddleocr`)
+# SKIP_KG_LINK=1 ./scripts/setup_rag.sh cpu
 
 # Add doc_rag to your PATH (persist in ~/.bashrc or ~/.zshrc)
 export PATH="/path/to/doc_rag:/path/to/doc_rag/scripts:$PATH"

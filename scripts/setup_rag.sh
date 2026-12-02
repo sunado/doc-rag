@@ -6,8 +6,9 @@ set -euo pipefail
 #   2. Creates local ./.venv and installs doc-rag + dependencies (including fastembed)
 #   3. Installs OCR engine (default: RapidOCR on ONNX Runtime — fast on CPU & tiny setup;
 #      set OCR_ENGINE=paddleocr to install full PaddleOCR / PP-StructureV3 instead)
-#   4. Pre-downloads local FastEmbed ONNX embedding model into ./models/embeddings
-#   5. Sets executable permissions on helper scripts and creates default doc_rag.toml (port 9992)
+#   4. Pre-downloads local FastEmbed ONNX fallback embedding model into ./models/embeddings
+#   5. Installs Stage-2 KG Linker (`kg-gliner` / GLiNER2.5) for `doc_rag link` & pre-downloads model
+#   6. Sets executable permissions on helper scripts and creates default doc_rag.toml (ports 9992/9993)
 #
 # Usage:
 #   ./scripts/setup_rag.sh [cpu|cuda]
@@ -16,9 +17,12 @@ set -euo pipefail
 #   OCR_ENGINE=rapidocr        OCR engine: rapidocr (default, fast CPU ONNX) or paddleocr
 #   SKIP_OCR=1                 Skip installing OCR packages
 #   SKIP_OCR_DOWNLOAD=1        Skip warming up / pre-downloading OCR model weights
-#   OCR_LANG=en                Default OCR language (default: en)
-#   EMBEDDING_MODEL=...        Local FastEmbed ONNX model (default: nomic-ai/nomic-embed-text-v1.5-Q)
-#   SKIP_EMBED_DOWNLOAD=1      Skip pre-downloading local embedding model weights
+#   OCR_LANG=auto              Default OCR language (default: auto = multilingual EN+JA+ZH)
+#   EMBEDDING_MODEL=...        Local FastEmbed ONNX fallback model (default: nomic-ai/nomic-embed-text-v1.5-Q)
+#   SKIP_EMBED_DOWNLOAD=1      Skip pre-downloading local fallback embedding model weights
+#   SKIP_KG_LINK=1             Skip installing Stage-2 KG linker (`gliner2`) for `doc_rag link`
+#   LINK_MODEL=...             GLiNER2 model to pre-download (default: fastino/gliner2.5-multi-v1)
+#   SKIP_LINK_DOWNLOAD=1       Skip pre-downloading GLiNER2 model weights
 #   PADDLE_CUDA_INDEX_URL      Custom PaddlePaddle GPU wheel index URL when OCR_ENGINE=paddleocr in CUDA mode
 
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,9 +37,13 @@ fi
 OCR_ENGINE="${OCR_ENGINE:-rapidocr}"
 SKIP_OCR="${SKIP_OCR:-0}"
 SKIP_OCR_DOWNLOAD="${SKIP_OCR_DOWNLOAD:-0}"
-OCR_LANG="${OCR_LANG:-en}"
+OCR_LANG="${OCR_LANG:-auto}"
 EMBEDDING_MODEL="${EMBEDDING_MODEL:-nomic-ai/nomic-embed-text-v1.5-Q}"
 SKIP_EMBED_DOWNLOAD="${SKIP_EMBED_DOWNLOAD:-0}"
+SKIP_KG_LINK="${SKIP_KG_LINK:-0}"
+LINK_MODEL="${LINK_MODEL:-fastino/gliner2.5-multi-v1}"
+SKIP_LINK_DOWNLOAD="${SKIP_LINK_DOWNLOAD:-0}"
+TORCH_CPU_INDEX_URL="${TORCH_CPU_INDEX_URL:-https://download.pytorch.org/whl/cpu}"
 TOOLS_DIR="$PROJECT_ROOT/.tools"
 LOCAL_UV_DIR="$TOOLS_DIR/uv"
 VENV_DIR="$PROJECT_ROOT/.venv"
@@ -229,7 +237,32 @@ with EmbeddingClient(cfg) as client:
 PYEOF
 fi
 
-# 5. Make scripts executable and initialize local default doc_rag.toml (port 9992) if absent
+# 5. Install Stage-2 KG Linker (`kg-gliner` / GLiNER2.5) for `doc_rag link`
+if [ "$SKIP_KG_LINK" != "1" ]; then
+  if [ "$MODE" = "cpu" ]; then
+    echo "[setup_rag] Installing Stage-2 KG linker (GLiNER2, CPU PyTorch mode)..."
+    "$UV_BIN" pip install --python "$VENV_DIR/bin/python" torch --index-url "$TORCH_CPU_INDEX_URL" || \
+      echo "[setup_rag] Warning: CPU torch index failed; falling back to default PyPI torch." >&2
+    "$UV_BIN" pip install --python "$VENV_DIR/bin/python" -e ".[kg-gliner]"
+  else
+    echo "[setup_rag] Installing Stage-2 KG linker (GLiNER2, CUDA mode)..."
+    "$UV_BIN" pip install --python "$VENV_DIR/bin/python" -e ".[kg-gliner]"
+  fi
+
+  if [ "$SKIP_LINK_DOWNLOAD" != "1" ]; then
+    echo "[setup_rag] Pre-downloading GLiNER2 model ($LINK_MODEL)..."
+    "$VENV_DIR/bin/python" - "$LINK_MODEL" <<'PYEOF'
+import sys
+from gliner2 import AutoExtractor
+
+model_name = sys.argv[1]
+AutoExtractor.from_pretrained(model_name)
+print(f"[setup_rag] GLiNER2 linker model ready: {model_name}.")
+PYEOF
+  fi
+fi
+
+# 6. Make scripts executable and initialize local default doc_rag.toml (ports 9992/9993) if absent
 chmod +x "$SCRIPT_DIR/start_llama_server.sh" "$SCRIPT_DIR/setup_rag.sh" "$SCRIPT_DIR/doc_rag.sh"
 if [ -f "$PROJECT_ROOT/doc_rag" ]; then
   chmod +x "$PROJECT_ROOT/doc_rag"
@@ -247,11 +280,12 @@ echo "Add doc_rag to your PATH manually:"
 echo "  export PATH=\"$PROJECT_ROOT:$PROJECT_ROOT/scripts:\$PATH\""
 echo ""
 echo "Next steps:"
-echo "  1. Start llama.cpp server (auto-downloads llama-server + MiniCPM5 GGUF on port 9992):"
+echo "  1. Start llama.cpp servers (MiniCPM5 LLM on :9992 + harrier-oss embed on :9993):"
 echo "       $SCRIPT_DIR/start_llama_server.sh $MODE"
 echo "  2. Run doc_rag from anywhere:"
 echo "       doc_rag doctor"
 echo "       doc_rag index /path/to/your_docs"
+echo "       doc_rag link /path/to/your_docs"
 echo "       doc_rag search \"Your question\" --target /path/to/your_docs"
 echo "       doc_rag serve-mcp --target /path/to/your_docs"
 echo "============================================================"

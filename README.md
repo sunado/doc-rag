@@ -6,7 +6,8 @@ Local-first, cross-platform (**Linux & Windows**, **CPU / CUDA / Vulkan**) CLI t
 
 `doc-rag` turns a local folder of mixed office and text documents (`.pdf`, `.docx`, `.doc`, `.xlsx`, `.xls`, `.pptx`, `.ppt`, `.md`, `.txt`) into a private, queryable **Knowledge Graph + Hybrid Search** index without sending data to external APIs.
 
-- **Document Q&A with Exact Citations**: Combines dense vector search (`sqlite-vec`), lexical BM25 (`FTS5`), and Knowledge Graph traversal (RRF) to return synthesized answers with exact **file location** and **position in file** (page/sheet, section, line range, character offsets).
+- **Document Q&A with Exact Citations**: Combines multilingual dense vector search (`sqlite-vec` with `harrier-oss-v1-270m`), lexical BM25 (`FTS5` with EN/JA tokenization), and Knowledge Graph traversal (RRF) to return synthesized answers with exact **file location** and **position in file** (page/sheet, section, line range, character offsets).
+- **Two-Stage Knowledge Graph Pipeline**: Fast ingestion via `doc_rag index` (local multilingual heuristic KG, `chunk_size = 2000` with table-header repetition), followed by optional high-precision semantic linking via `doc_rag link` (**GLiNER2.5** multilingual encoder). KG retrieval auto-enables per database (`linked_graph_weight = 0.15`) only after `link` has run — unlinked folders stay pure Vector + FTS5 (`0.0`).
 - **Scanned Docs & Embedded Tables**: Automatically extracts images / scanned PDF pages and parses them into clean GitHub-Flavored Markdown tables via local OCR (**RapidOCR** ONNX Runtime by default, optional **PaddleOCR**) orchestrated through LLM tool calls.
 - **Incremental Sync**: Tracks SHA-256 hashes so re-running `update` only re-indexes new or modified files and prunes deleted ones.
 - **AI Assistant Integration (MCP)**: Exposes hybrid search, KG traversal, and chunk lookup to MCP clients (`stdio`, `streamable-http`, `sse`).
@@ -27,6 +28,9 @@ Everything installs locally inside the repository (`.venv/`, `.tools/`, `models/
 # Installs local uv, creates .venv, installs doc-rag + RapidOCR + FastEmbed embedding model, and generates doc_rag.toml
 ./scripts/setup_rag.sh cpu     # or: ./scripts/setup_rag.sh cuda
 
+# Optional: install GLiNER2.5 for Stage-2 semantic KG linking (`doc_rag link`)
+# uv pip install -e ".[kg-gliner]"
+
 # Optional: use PaddleOCR instead of RapidOCR
 # OCR_ENGINE=paddleocr ./scripts/setup_rag.sh cpu
 
@@ -38,14 +42,14 @@ export PATH="/path/to/doc_rag:/path/to/doc_rag/scripts:$PATH"
 ```powershell
 uv venv
 .\.venv\Scripts\Activate.ps1
-uv pip install -e ".[ocr-cpu]"   # or ".[ocr-cuda]"
+uv pip install -e ".[ocr-cpu]"   # or ".[ocr-cuda]", plus ".[kg-gliner]" for Stage-2 KG linking
 doc-rag init --device cpu        # or --device cuda
 ```
 Add `C:\path\to\doc_rag` (or `C:\path\to\doc_rag\scripts`) to your Windows User `PATH` to invoke `doc_rag` / `doc_rag.bat` from anywhere.
 
 ### 2. Start Local LLM & Embedding Servers (`llama-server`, Default Ports `9992` & `9993`)
 
-The launcher automatically downloads prebuilt `llama-server` (into `.tools/llama.cpp/`), **MiniCPM5-2B-Q4_K_M** GGUF, and **nomic-embed-text-v2-moe.Q8_0** GGUF (multilingual, into `models/`), then starts both the chat LLM (`http://127.0.0.1:9992`, `--reasoning off`) and the dedicated embedding server (`http://127.0.0.1:9993`, `--embedding --pooling mean`) if not already running:
+The launcher automatically downloads prebuilt `llama-server` (into `.tools/llama.cpp/`), **MiniCPM5-2B-Q4_K_M** GGUF, and **harrier-oss-v1-270M-Q8_0** GGUF (94+ languages incl. EN & JA, 640d, 32K trained context, into `models/`), then starts both the chat LLM (`http://127.0.0.1:9992`, `--reasoning off`) and the dedicated embedding server (`http://127.0.0.1:9993`, `--embedding --pooling last`) if not already running:
 
 **Linux:**
 ```bash
@@ -81,20 +85,24 @@ doc_rag check /path/to/my_docs
 # 2. Index a document folder (fast heuristic KG by default; pass --llm-kg to extract KG with LLM, or --no-ocr)
 doc_rag index /path/to/my_docs
 
-# 3. Incrementally update after adding, editing, or deleting files
+# 3. Optional Stage-2 semantic KG linking with GLiNER2.5 (rebuilds clean entities & relations without re-converting/re-embedding;
+#    automatically enables KG retrieval `linked_graph_weight = 0.15` for this folder's DB)
+doc_rag link /path/to/my_docs
+
+# 4. Incrementally update after adding, editing, or deleting files
 doc_rag update /path/to/my_docs
 
-# 4. Hybrid search (Answer + File Location + Position in File)
+# 5. Hybrid search (Answer + File Location + Position in File)
 doc_rag search "What was Q3 revenue?" --target /path/to/my_docs
 doc_rag search "What was Q3 revenue?" --target /path/to/my_docs --no-llm --json
 
-# 5. Inspect indexed documents and Knowledge Graph stats
+# 6. Inspect indexed documents and Knowledge Graph stats
 doc_rag status --target /path/to/my_docs
 
-# 6. Launch the interactive Knowledge Graph web viewer (http://127.0.0.1:9749)
+# 7. Launch the interactive Knowledge Graph web viewer (http://127.0.0.1:9749)
 doc_rag view /path/to/my_docs
 
-# 7. Start the MCP server for AI clients
+# 8. Start the MCP server for AI clients
 doc_rag serve-mcp --target /path/to/my_docs
 doc_rag serve-mcp --target /path/to/my_docs --transport streamable-http --port 8765
 ```

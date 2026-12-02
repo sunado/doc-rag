@@ -111,8 +111,8 @@ class ConverterConfig(BaseModel):
 
 
 class IndexingConfig(BaseModel):
-    chunk_size: int = 2000
-    chunk_overlap: int = 250
+    chunk_size: int = 1500
+    chunk_overlap: int = 200
     extract_kg_with_llm: bool = False
     max_entities_per_chunk: int = 12
     # Batch adjacent chunks into one KG LLM call (keeps retrieval chunks small for exact citations)

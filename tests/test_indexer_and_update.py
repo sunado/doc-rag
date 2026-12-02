@@ -219,8 +219,8 @@ def test_default_port_9992_and_sibling_temp_and_data_layout(tmp_path: Path, monk
     assert cfg.embedding.base_url == "http://127.0.0.1:9993/v1"
     assert cfg.embedding.model == "harrier-oss-v1-270m"
     assert cfg.embedding.dimension == 640
-    assert cfg.indexing.chunk_size == 2000
-    assert cfg.indexing.chunk_overlap == 250
+    assert cfg.indexing.chunk_size == 1500
+    assert cfg.indexing.chunk_overlap == 200
     assert cfg.indexing.extract_kg_with_llm is False
     assert cfg.search.vector_weight == 0.67
     assert cfg.search.fts_weight == 0.33

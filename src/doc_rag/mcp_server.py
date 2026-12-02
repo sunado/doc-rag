@@ -83,15 +83,14 @@ def create_mcp_server(config: AppConfig) -> Any:
         snippet_chars: int | None = None,
         compact: bool | None = None,
     ) -> str | dict[str, Any]:
-        """Hybrid search (sqlite-vec vector + FTS5 BM25 + Knowledge Graph) returning deduplicated file locations and adaptive query-focused evidence.
+        """Search indexed local documents (vector + FTS5 + Knowledge Graph) and return ready-to-cite Markdown passages with exact file names and page/sheet/section locations.
 
-        Defaults to fast 1-shot retrieval (`synthesize_answer=False`, `top_k=5`) with a rank-weighted
-        budget so the top 1-2 hits return complete passages without needing a follow-up file read.
-        Answer directly from the returned sources whenever sufficient; only call `get_chunk_context(chunk_id)`
-        if a source marked `truncated: true` is missing needed detail. Set `synthesize_answer=True` to
-        generate a local-LLM answer with compact citation stubs, or `include_full_content=True` for full chunks.
-        Results are compact (minified, token-lean) by default; pass `compact=False` for the verbose payload
-        with full chunk text, rank signals, and KG context.
+        Top hits are returned complete within an adaptive budget so you can answer the user directly
+        in one turn. Do not call `read_file` on binary documents (PDF, DOCX, XLSX, PPTX) or chain
+        `get_chunk_context` unless a required fact is genuinely missing from the returned passages.
+        Set `synthesize_answer=True` to generate a local-LLM answer with short citations,
+        `include_full_content=True` for every hit's full chunk text, or `compact=False` for the
+        verbose JSON payload with full chunk text, rank signals, and KG context.
         """
         use_compact = _is_compact(compact)
         eff_snippet_chars = (
@@ -119,14 +118,12 @@ def create_mcp_server(config: AppConfig) -> Any:
                     payload = result.to_dict()
                     payload["synthesized"] = result.synthesized
                     return payload
-                return _dump_compact(
-                    result.to_compact_dict(
-                        snippet_chars=eff_snippet_chars,
-                        top_snippet_chars=eff_top_chars,
-                        max_total_chars=config.search.compact_max_total_chars,
-                        citation_preview_chars=config.search.citation_preview_chars,
-                        include_full_content=include_full_content,
-                    )
+                return result.to_markdown(
+                    snippet_chars=eff_snippet_chars,
+                    top_snippet_chars=eff_top_chars,
+                    max_total_chars=config.search.compact_max_total_chars,
+                    citation_preview_chars=config.search.citation_preview_chars,
+                    include_full_content=include_full_content,
                 )
             finally:
                 emb.close()
@@ -181,7 +178,7 @@ def create_mcp_server(config: AppConfig) -> Any:
 
     @tool
     def get_chunk_context(chunk_id: int, window: int = 0, compact: bool | None = None) -> str | dict[str, Any]:
-        """Fetch full text and exact file location/position for a chunk ID (set `window=1` only if neighboring chunks are also needed).
+        """Optional drill-down: fetch the full text of a single chunk_id only if a passage from `hybrid_search` is clearly missing a required detail. Do not call routinely when `hybrid_search` already answers the question.
 
         Compact by default (short `pos` like `Page 29, L610-653`); pass `compact=False` for full position labels.
         """

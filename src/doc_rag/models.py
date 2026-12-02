@@ -177,6 +177,24 @@ class SearchHit:
             "content": self.content,
         }
 
+    def readable_location(self) -> str:
+        """Human-readable location without code line-range syntax (e.g. `Page 29`, `Sheet 'Roadmap'`)."""
+        parts: list[str] = []
+        loc = (self.page_or_sheet or "").strip()
+        if loc and loc.lower() != "document":
+            parts.append(loc)
+        sec = (self.section_title or "").strip()
+        sec_low = sec.lower()
+        if (
+            sec
+            and sec_low != loc.lower()
+            and sec_low != (self.file_name or "").strip().lower()
+            and not sec_low.startswith("page ")
+            and not sec_low.startswith("ocr content (")
+        ):
+            parts.append(sec[:48])
+        return " · ".join(parts) if parts else "Document"
+
     def compact_position(self) -> str:
         """Short location string without byte-offset noise (e.g. `Page 29, L610-653`)."""
         return compact_position_label(
@@ -334,6 +352,104 @@ class HybridSearchResponse:
         if not include_full_content and any(s.get("truncated") for s in sources):
             out["hint"] = "Only call get_chunk_context(chunk_id) if a truncated source is missing needed detail."
         return out
+
+    def to_markdown(
+        self,
+        *,
+        snippet_chars: int = 380,
+        top_snippet_chars: int | None = 1150,
+        max_total_chars: int = 2600,
+        citation_preview_chars: int = 160,
+        include_full_content: bool = False,
+        max_graph_triples: int = 6,
+    ) -> str:
+        """Format search results as clean, ready-to-cite Markdown (similar to web search results).
+
+        Avoids JSON boilerplate, `snippet`/`truncated` flags, code-style line ranges, and follow-up
+        tool hints that cause coding-agent harnesses (such as VS Code Copilot) to trigger unnecessary
+        secondary `read_file` or `get_chunk_context` tool calls.
+        """
+        from doc_rag.search.snippet import extract_query_snippet
+
+        if not self.hits:
+            return self.answer or "No relevant indexed documents were found for your query."
+
+        total_budget = max(snippet_chars, int(max_total_chars))
+        n_hits = len(self.hits)
+        eff_top_cap = max(snippet_chars, int(top_snippet_chars)) if top_snippet_chars is not None else snippet_chars
+
+        passages: list[tuple[SearchHit, str]] = []
+        used_chars = 0
+        for idx, hit in enumerate(self.hits):
+            if include_full_content:
+                text = hit.content.strip()
+            elif self.synthesized:
+                text = extract_query_snippet(hit.content, self.query, max_chars=citation_preview_chars)
+            else:
+                remaining_hits = n_hits - idx - 1
+                reserve_for_tail = remaining_hits * min(220, snippet_chars)
+                avail = max(160, total_budget - used_chars - reserve_for_tail)
+                if idx < 2 and top_snippet_chars is not None:
+                    slot_budget = min(eff_top_cap, avail)
+                else:
+                    slot_budget = min(snippet_chars, max(160, total_budget - used_chars))
+                raw_clean = hit.content.strip()
+                near_miss_margin = 120 if top_snippet_chars is not None else 0
+                if (
+                    len(raw_clean) <= slot_budget + near_miss_margin
+                    and used_chars + len(raw_clean) <= total_budget + near_miss_margin
+                ):
+                    text = raw_clean
+                else:
+                    text = extract_query_snippet(hit.content, self.query, max_chars=slot_budget)
+                used_chars += len(text)
+
+            # Strip redundant leading `## Page N` heading when location already names that page
+            loc = hit.readable_location()
+            lines = text.splitlines()
+            if lines and lines[0].lstrip("#").strip().lower() == (hit.page_or_sheet or "").strip().lower():
+                text = "\n".join(lines[1:]).strip()
+            passages.append((hit, text))
+
+        blocks: list[str] = []
+        if self.synthesized:
+            blocks.append(self.answer.strip())
+            cite_lines = ["### Citations"]
+            for idx, (hit, preview) in enumerate(passages, start=1):
+                one_line = " ".join(preview.split())
+                cite_lines.append(f"- [{idx}] {hit.file_name} ({hit.readable_location()}, chunk {hit.chunk_id}): {one_line}")
+            blocks.append("\n".join(cite_lines))
+        else:
+            for idx, (hit, text) in enumerate(passages, start=1):
+                loc = hit.readable_location()
+                blocks.append(f"### [{idx}] {hit.file_name} — {loc} (chunk {hit.chunk_id})\n{text}")
+
+        compact_triples: list[str] = []
+        seen_triples: set[tuple[str, str, str]] = set()
+        for t in self.graph_context:
+            src = str(t.get("source", "")).strip()
+            rel = str(t.get("relation", "")).strip()
+            tgt = str(t.get("target", "")).strip()
+            if not (src and rel and tgt):
+                continue
+            key = (src.lower(), rel.upper(), tgt.lower())
+            if key in seen_triples:
+                continue
+            seen_triples.add(key)
+            compact_triples.append(f"- {src} --[{rel}]--> {tgt}")
+            if len(compact_triples) >= max(0, max_graph_triples):
+                break
+        if compact_triples:
+            blocks.append("### Knowledge Graph Facts\n" + "\n".join(compact_triples))
+
+        # Deduplicated source paths footer
+        seen_paths: dict[str, str] = {}
+        for hit, _ in passages:
+            seen_paths.setdefault(hit.file_path, hit.file_name)
+        src_lines = ["Sources:"] + [f"- {name}: {path}" for path, name in seen_paths.items()]
+        blocks.append("\n".join(src_lines))
+
+        return "\n\n".join(blocks)
 
 
 @dataclass(slots=True)

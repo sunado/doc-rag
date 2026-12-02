@@ -97,8 +97,8 @@ pdf_render_dpi = 200
 scanned_page_min_chars = 40
 
 [indexing]
-chunk_size = 2000
-chunk_overlap = 250
+chunk_size = 1500
+chunk_overlap = 200
 # Use fast local heuristic KG extraction by default (set true or pass --llm-kg to extract KG with LLM)
 extract_kg_with_llm = false
 max_entities_per_chunk = 12

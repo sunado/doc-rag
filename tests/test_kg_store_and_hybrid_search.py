@@ -772,9 +772,18 @@ def test_compact_hybrid_search_mcp_snippet_and_synthesized_modes(tmp_path: Path)
     assert "snippet" in cli_compact["sources"][0]
     assert "content" not in cli_compact["sources"][0]
 
-    # MCP server registers updated `hybrid_search` defaults (`synthesize_answer=False`, `top_k=5`)
+    # MCP server returns clean search-web-style Markdown (no JSON/`truncated`/`hint` bait)
+    import asyncio
+
     mcp = create_mcp_server(cfg)
     assert mcp.name == "doc-rag"
+    mcp_res = asyncio.run(mcp.call_tool("hybrid_search", {"query": "Cobalt Reactor thermal efficiency", "top_k": 3}))
+    mcp_text = mcp_res.content[0].text
+    assert "### [1] report.md" in mcp_text
+    assert "Cobalt Reactor" in mcp_text
+    assert "Sources:" in mcp_text
+    assert '"truncated"' not in mcp_text
+    assert "get_chunk_context" not in mcp_text
     emb.close()
 
 
@@ -836,13 +845,13 @@ def test_mcp_tools_return_compact_results_by_default(tmp_path: Path) -> None:
         return "".join(c.text for c in content), getattr(res, "structured_content", None)
 
     async def _run() -> None:
-        # hybrid_search: minified JSON text, files map, no duplicated structuredContent
+        # hybrid_search: clean ready-to-cite Markdown (no JSON/`truncated`/line-range bait, no structuredContent)
         text, structured = await _call("hybrid_search", {"query": "OWASP Top 10 2025"})
         assert structured is None
-        assert "\n  " not in text  # minified, not indent=2
-        payload = json.loads(text)
-        assert payload["files"] == {"f1": str(src_file.resolve())}
-        assert all("snippet" in s and "content" not in s for s in payload["sources"])
+        assert "### [1] owasp.md" in text
+        assert "A01:2025 Broken Access Control" in text
+        assert f"- owasp.md: {src_file.resolve()}" in text
+        assert '"truncated"' not in text and "get_chunk_context" not in text
 
         verbose_text, _ = await _call("hybrid_search", {"query": "OWASP Top 10 2025", "compact": False})
         verbose = json.loads(verbose_text)

@@ -26,8 +26,8 @@ def _is_md_table_sep_line(stripped: str) -> bool:
 def chunk_markdown_document(
     markdown: str,
     source_path: Path,
-    chunk_size: int = 2000,
-    chunk_overlap: int = 250,
+    chunk_size: int = 1500,
+    chunk_overlap: int = 200,
 ) -> list[ChunkRecord]:
     """Split converted Markdown into overlapping chunks with exact positional metadata.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 import sqlite3
 import struct
@@ -11,26 +12,16 @@ from typing import Any
 
 import sqlite_vec
 
+from doc_rag.kg.languages import get_all_fts_stopwords
 from doc_rag.models import ChunkRecord, EntityItem, RelationItem
 
 SCHEMA_VERSION = "1"
-_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
-_FTS_STOPWORDS = frozenset(
-    {
-        "a", "an", "the", "and", "or", "but", "if", "then", "else", "when",
-        "at", "by", "for", "with", "about", "against", "between", "into",
-        "through", "during", "before", "after", "above", "below", "to", "from",
-        "up", "down", "in", "out", "on", "off", "over", "under", "again",
-        "further", "once", "here", "there", "where", "why", "how", "all",
-        "any", "both", "each", "few", "more", "most", "other", "some", "such",
-        "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very",
-        "can", "will", "just", "should", "now", "is", "are", "was", "were",
-        "be", "been", "being", "have", "has", "had", "do", "does", "did",
-        "what", "which", "who", "whom", "this", "that", "these", "those",
-        "of", "as", "it", "its", "their", "they", "them", "we", "our", "you",
-        "your",
-    }
+# Keep contiguous Kanji/Katakana runs intact while splitting on Hiragana particles and punctuation
+_FTS_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9_]+|[\u30a0-\u30ff\u30fc\u4e00-\u9fff\u3005]+|[\u3040-\u309f]+"
 )
+_ASCII_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+_FTS_STOPWORDS = get_all_fts_stopwords()
 
 
 def serialize_f32(vector: list[float]) -> bytes:
@@ -38,25 +29,38 @@ def serialize_f32(vector: list[float]) -> bytes:
     return struct.pack(f"<{len(vector)}f", *vector)
 
 
+def _format_fts_term(tok: str) -> str:
+    # Prefix-match multi-char CJK/Katakana tokens so unspaced Japanese prose & compounds match in FTS5
+    if not tok.isascii() and len(tok) >= 2:
+        return f'"{tok}"*'
+    return f'"{tok}"'
+
+
+def _is_pure_hiragana(tok: str) -> bool:
+    return bool(tok) and all("\u3040" <= ch <= "\u309f" for ch in tok)
+
+
 def _safe_fts_query(query: str) -> str:
     tokens = _FTS_TOKEN_RE.findall(query)
     if not tokens:
         return ""
-    # Deduplicate while preserving order, stripping common English stopwords and 1-char ASCII
-    # tokens so FTS5 avoids scanning every document for "the"/"in"/"of".
+    # Deduplicate while preserving order, stripping configured language stopwords, pure-Hiragana
+    # grammatical runs, and 1-char tokens when multi-char content tokens are present.
     seen_filtered: set[str] = set()
     filtered: list[str] = []
     seen_all: set[str] = set()
     all_unique: list[str] = []
     for tok in tokens:
         low = tok.lower()
+        term = _format_fts_term(tok)
         if low not in seen_all:
             seen_all.add(low)
-            all_unique.append(f'"{tok}"')
-        is_ascii_single = len(low) < 2 and low.isascii()
-        if low not in seen_filtered and low not in _FTS_STOPWORDS and not is_ascii_single:
+            all_unique.append(term)
+        if len(low) < 2 or _is_pure_hiragana(low) or low in _FTS_STOPWORDS:
+            continue
+        if low not in seen_filtered:
             seen_filtered.add(low)
-            filtered.append(f'"{tok}"')
+            filtered.append(term)
     chosen = filtered if filtered else all_unique
     return " OR ".join(chosen[:16])
 
@@ -507,19 +511,22 @@ class KnowledgeGraphStore:
         if not rows:
             return []
 
-        # Prioritize longer, exact word-boundary entity matches in the query, then fill with BM25 matches
+        # Prioritize longer, exact boundary-aware entity matches in the query, then fill with BM25 matches
         exact_candidates: list[tuple[int, int]] = []
         bm25_fallback: list[int] = []
         for r in rows:
             eid = int(r["id"])
             ename = str(r["normalized_name"])
-            if len(ename) >= 2 and (
-                ename in token_set
-                or (
-                    len(ename) >= 3
-                    and re.search(rf"(?<![A-Za-z0-9_]){re.escape(ename)}(?![A-Za-z0-9_])", q_low)
-                )
-            ):
+            is_exact = False
+            if len(ename) >= 2:
+                if ename in token_set:
+                    is_exact = True
+                elif (len(ename) >= 3 or not ename.isascii()) and ename in q_low:
+                    left = r"(?<![A-Za-z0-9_])" if _ASCII_WORD_CHAR_RE.match(ename[0]) else ""
+                    right = r"(?![A-Za-z0-9_])" if _ASCII_WORD_CHAR_RE.match(ename[-1]) else ""
+                    if (not left and not right) or re.search(f"{left}{re.escape(ename)}{right}", q_low):
+                        is_exact = True
+            if is_exact:
                 exact_candidates.append((len(ename), eid))
             else:
                 bm25_fallback.append(eid)
@@ -558,26 +565,92 @@ class KnowledgeGraphStore:
         ).fetchall()
         return [(int(r["rowid"]), float(r["score"])) for r in rows]
 
+    def _get_entity_chunk_dfs(self, entity_ids: list[int]) -> dict[int, int]:
+        """Return chunk document frequency (`df`) for each entity ID."""
+        if not entity_ids:
+            return {}
+        placeholders = ",".join("?" for _ in entity_ids)
+        rows = self.conn.execute(
+            f"""
+            SELECT entity_id, COUNT(*) AS df
+            FROM chunk_entities
+            WHERE entity_id IN ({placeholders})
+            GROUP BY entity_id
+            """,
+            entity_ids,
+        ).fetchall()
+        return {int(r["entity_id"]): int(r["df"]) for r in rows}
+
     def expand_graph(
         self,
         seed_entity_ids: list[int],
         hops: int = 1,
         max_triples: int = 25,
+        *,
+        seed_weights: dict[int, float] | None = None,
+        max_hub_ratio: float = 0.05,
+        max_hub_chunks: int = 150,
     ) -> dict[str, Any]:
-        """Traverse Knowledge Graph from seed entities to gather neighbor triples and linked chunk IDs."""
+        """Traverse Knowledge Graph with IDF damping, hub capping, and degree-normalized propagation.
+
+        Suppresses mega-hub entities (e.g., `Page 1`, generic terms appearing across a large share
+        of chunks) from blowing up 1-hop fan-out, and weights chunk scores by entity specificity
+        (`idf(e) / sqrt(df(e))`) combined with propagated seed mass.
+        """
         if not seed_entity_ids:
             return {"entities": [], "triples": [], "chunk_scores": {}, "chunk_entity_names": {}}
 
-        frontier = set(seed_entity_ids)
-        visited = set(seed_entity_ids)
+        unique_seeds: list[int] = []
+        seen_seed_set: set[int] = set()
+        for eid in seed_entity_ids:
+            if eid not in seen_seed_set:
+                seen_seed_set.add(eid)
+                unique_seeds.append(eid)
+
+        total_chunks_row = self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
+        total_chunks = max(1, int(total_chunks_row[0]) if total_chunks_row else 1)
+
+        # Apply hard hub cutoff only on non-trivial corpora; tiny DBs still get smooth IDF damping
+        hub_cap: int | None = None
+        if total_chunks >= 40 and max_hub_ratio > 0:
+            hub_cap = max(25, min(max_hub_chunks, int(total_chunks * max_hub_ratio)))
+
+        entity_dfs: dict[int, int] = self._get_entity_chunk_dfs(unique_seeds)
+
+        def _idf(df: int) -> float:
+            return math.log1p((total_chunks + 1.0) / (max(1, df) + 1.0))
+
+        def _is_hub(eid: int) -> bool:
+            return hub_cap is not None and entity_dfs.get(eid, 1) > hub_cap
+
+        # Initialize seed mass (damping mega-hub seeds)
+        entity_mass: dict[int, float] = {}
+        for eid in unique_seeds:
+            base_w = float(seed_weights.get(eid, 1.0)) if seed_weights else 1.0
+            base_w = max(0.05, base_w)
+            if _is_hub(eid):
+                base_w *= 0.15
+            entity_mass[eid] = base_w
+
+        # Start traversal from non-hub seeds (fallback to lowest-df seeds if all seeds are hubs)
+        non_hub_seeds = [eid for eid in unique_seeds if not _is_hub(eid)]
+        if non_hub_seeds:
+            frontier = set(non_hub_seeds)
+        else:
+            lowest_df_seeds = sorted(unique_seeds, key=lambda eid: entity_dfs.get(eid, 1))[:2]
+            frontier = set(lowest_df_seeds)
+
+        visited: set[int] = set(unique_seeds)
         triples: list[dict[str, Any]] = []
+        triple_scores: list[float] = []
         seen_rel_ids: set[int] = set()
 
-        for _ in range(max(1, hops)):
-            if not frontier:
+        for hop in range(max(1, hops)):
+            if not frontier or len(triples) >= max_triples:
                 break
             placeholders = ",".join("?" for _ in frontier)
             params = list(frontier) + list(frontier)
+            fetch_limit = max(max_triples * 6, 80)
             rows = self.conn.execute(
                 f"""
                 SELECT r.id, r.relation_type, r.description, r.weight, r.chunk_id,
@@ -591,11 +664,55 @@ class KnowledgeGraphStore:
                 ORDER BY r.weight DESC
                 LIMIT ?
                 """,
-                params + [max_triples * 2],
+                params + [fetch_limit],
             ).fetchall()
 
-            next_frontier: set[int] = set()
+            if not rows:
+                break
+
+            # Fetch chunk frequencies for any newly encountered endpoint entities
+            unknown_eids = [
+                nid
+                for r in rows
+                for nid in (int(r["src_id"]), int(r["tgt_id"]))
+                if nid not in entity_dfs
+            ]
+            if unknown_eids:
+                entity_dfs.update(self._get_entity_chunk_dfs(list(set(unknown_eids))))
+
+            # Compute per-frontier out-degree in this candidate pool for PPR-style normalization
+            frontier_deg: dict[int, int] = {}
+            scored_candidates: list[tuple[float, int, int, Any]] = []
             for r in rows:
+                rid = int(r["id"])
+                if rid in seen_rel_ids:
+                    continue
+                src_id = int(r["src_id"])
+                tgt_id = int(r["tgt_id"])
+                if src_id in frontier and tgt_id in frontier:
+                    u, v = (src_id, tgt_id) if entity_mass.get(src_id, 0.0) >= entity_mass.get(tgt_id, 0.0) else (tgt_id, src_id)
+                elif src_id in frontier:
+                    u, v = src_id, tgt_id
+                else:
+                    u, v = tgt_id, src_id
+
+                # Never traverse *into* a mega-hub neighbor unless it was already an explicit seed
+                if _is_hub(v) and v not in seen_seed_set:
+                    continue
+
+                frontier_deg[u] = frontier_deg.get(u, 0) + 1
+                df_v = max(1, entity_dfs.get(v, 1))
+                w = max(0.1, float(r["weight"]))
+                edge_score = w * entity_mass.get(u, 0.25) * (_idf(df_v) / math.sqrt(df_v))
+                scored_candidates.append((edge_score, u, v, r))
+
+            scored_candidates.sort(key=lambda item: item[0], reverse=True)
+            next_frontier: set[int] = set()
+            hop_decay = 0.45 / (hop + 1)
+
+            for edge_score, u, v, r in scored_candidates:
+                if len(triples) >= max_triples:
+                    break
                 rid = int(r["id"])
                 if rid in seen_rel_ids:
                     continue
@@ -611,47 +728,60 @@ class KnowledgeGraphStore:
                         "chunk_id": int(r["chunk_id"]),
                     }
                 )
-                for nid in (int(r["src_id"]), int(r["tgt_id"])):
-                    if nid not in visited:
-                        visited.add(nid)
-                        next_frontier.add(nid)
-                if len(triples) >= max_triples:
-                    break
+                triple_scores.append(edge_score)
+
+                out_deg = max(1, frontier_deg.get(u, 1))
+                w = min(1.5, max(0.1, float(r["weight"])))
+                propagated = hop_decay * entity_mass.get(u, 0.25) * w / math.sqrt(out_deg)
+                if v not in seen_seed_set:
+                    entity_mass[v] = min(1.2, entity_mass.get(v, 0.0) + propagated)
+                if v not in visited:
+                    visited.add(v)
+                    if not _is_hub(v):
+                        next_frontier.add(v)
+
             frontier = next_frontier
 
-        # Gather chunks linked to seed & visited entities (higher weight for direct seed matches)
-        all_eids = list(visited)
-        placeholders = ",".join("?" for _ in all_eids)
-        ce_rows = self.conn.execute(
-            f"""
-            SELECT ce.chunk_id, e.id AS entity_id, e.name AS entity_name
-            FROM chunk_entities ce
-            JOIN entities e ON e.id = ce.entity_id
-            WHERE ce.entity_id IN ({placeholders})
-            """,
-            all_eids,
-        ).fetchall()
+        # Score chunks linked to non-hub visited entities using IDF / sqrt(df) weighting
+        score_eids = [eid for eid in visited if not _is_hub(eid)]
+        if not score_eids:
+            score_eids = sorted(unique_seeds, key=lambda eid: entity_dfs.get(eid, 1))[:3]
 
-        seed_set = set(seed_entity_ids)
         chunk_scores: dict[int, float] = {}
         chunk_entity_names: dict[int, list[str]] = {}
-        for r in ce_rows:
-            cid = int(r["chunk_id"])
-            eid = int(r["entity_id"])
-            ename = str(r["entity_name"])
-            boost = 1.0 if eid in seed_set else 0.45
-            chunk_scores[cid] = chunk_scores.get(cid, 0.0) + boost
-            names = chunk_entity_names.setdefault(cid, [])
-            if ename not in names:
-                names.append(ename)
+        if score_eids:
+            score_placeholders = ",".join("?" for _ in score_eids)
+            ce_rows = self.conn.execute(
+                f"""
+                SELECT ce.chunk_id, e.id AS entity_id, e.name AS entity_name
+                FROM chunk_entities ce
+                JOIN entities e ON e.id = ce.entity_id
+                WHERE ce.entity_id IN ({score_placeholders})
+                """,
+                score_eids,
+            ).fetchall()
 
-        # Also boost chunks directly carrying matched relations
-        for tr in triples:
+            for r in ce_rows:
+                cid = int(r["chunk_id"])
+                eid = int(r["entity_id"])
+                ename = str(r["entity_name"])
+                df = max(1, entity_dfs.get(eid, 1))
+                mass = entity_mass.get(eid, 0.25)
+                boost = mass * (_idf(df) / math.sqrt(df))
+                chunk_scores[cid] = chunk_scores.get(cid, 0.0) + boost
+                names = chunk_entity_names.setdefault(cid, [])
+                if ename not in names:
+                    names.append(ename)
+
+        # Boost chunks directly carrying high-scoring matched relations
+        for tr, esc in zip(triples, triple_scores):
             cid = int(tr["chunk_id"])
-            chunk_scores[cid] = chunk_scores.get(cid, 0.0) + 0.6
+            chunk_scores[cid] = chunk_scores.get(cid, 0.0) + min(2.0, 0.45 * esc)
 
+        all_eids = list(visited)
+        all_placeholders = ",".join("?" for _ in all_eids)
         ent_rows = self.conn.execute(
-            f"SELECT id, name, entity_type, description FROM entities WHERE id IN ({placeholders})",
+            f"SELECT id, name, entity_type, description FROM entities WHERE id IN ({all_placeholders})",
             all_eids,
         ).fetchall()
 

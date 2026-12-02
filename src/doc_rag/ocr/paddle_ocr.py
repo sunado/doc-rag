@@ -20,7 +20,14 @@ _HTML_TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOT
 _CODE_FENCE_OPEN_RE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*\n?")
 _CODE_FENCE_CLOSE_RE = re.compile(r"\n?\s*```\s*$")
 _TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
-_ALNUM_TOKEN_RE = re.compile(r"[A-Za-z0-9]+|[\u4e00-\u9fff]+")
+_ALNUM_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9]+|[\u3040-\u309f\u30a0-\u30ff\u30fc\u4e00-\u9fff\u3005]+"
+)
+_CJK_PUNCT_OK = frozenset(
+    ".,:;!?()[]'\"/-&%$@#+=*<>\\"
+    "。、「」『』【】（）〔〕［］〈〉《》：；！？・〜～％￥¥※"
+    "●○◎▲△■□◆◇★☆→←↑↓－―ー…‥　"
+)
 
 
 def _escape_md_cell(text: str) -> str:
@@ -241,8 +248,12 @@ def assess_ocr_quality(
     low_conf_cnt = sum(1 for s in scores if s < 0.70)
     low_conf_ratio = low_conf_cnt / len(scores)
 
-    alnum_chars = sum(1 for ch in non_ws_chars if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff"))
-    punct_ok = sum(1 for ch in non_ws_chars if ch in ".,:;!?()[]'\"/-&%$@#+=*<>\\")
+    alnum_chars = sum(
+        1
+        for ch in non_ws_chars
+        if ch.isalnum() or ("\u3040" <= ch <= "\u30ff") or ("\u4e00" <= ch <= "\u9fff")
+    )
+    punct_ok = sum(1 for ch in non_ws_chars if ch in _CJK_PUNCT_OK)
     garbled_chars = max(0, char_count - alnum_chars - punct_ok)
     garbled_ratio = garbled_chars / max(1, char_count)
 
@@ -255,7 +266,9 @@ def assess_ocr_quality(
 
     if image_size is not None:
         w, h = image_size
-        if (w * h) >= 400_000 and char_count < 25:
+        has_cjk = any(("\u3040" <= ch <= "\u30ff") or ("\u4e00" <= ch <= "\u9fff") for ch in non_ws_chars)
+        sparse_min = 10 if has_cjk else 25
+        if (w * h) >= 400_000 and char_count < sparse_min:
             issues.append(f"sparse_text_for_large_image({char_count}chars)")
 
     # Composite quality score in [0, 1] rewarding confidence, completeness, and clean text
@@ -488,34 +501,107 @@ def ocr_boxes_to_markdown(
     return (postprocess_ocr_markdown("\n".join(md_lines)), True)
 
 
-_RAPIDOCR_LANG_MAP = {
-    "ja": "japan",
-    "jp": "japan",
-    "japan": "japan",
-    "ko": "korean",
-    "korean": "korean",
-    "ar": "arabic",
-    "arabic": "arabic",
-    "ru": "cyrillic",
-    "cyrillic": "cyrillic",
-    "hi": "devanagari",
-    "devanagari": "devanagari",
-    "latin": "latin",
-    "fr": "latin",
-    "de": "latin",
-    "es": "latin",
-    "it": "latin",
-    "pt": "latin",
-    "vi": "latin",
-    "th": "th",
-    "el": "el",
-    "cht": "chinese_cht",
-    "chinese_cht": "chinese_cht",
+# Languages natively covered by RapidOCR's unified multilingual PP-OCRv6 model (EN + JA + ZH + 100+ langs)
+_RAPIDOCR_MULTI_LANGS = frozenset(
+    {"", "auto", "multi", "multilingual", "en", "ch", "zh", "ja", "jp", "japan"}
+)
+
+# Specialized single-script Rec.lang_type overrides (used with PP-OCRv5 / PP-OCRv4 fallback)
+_RAPIDOCR_SPECIALIZED_LANG_MAP = {
+    "ko": ("korean", "PP-OCRv5"),
+    "korean": ("korean", "PP-OCRv5"),
+    "ar": ("arabic", "PP-OCRv5"),
+    "arabic": ("arabic", "PP-OCRv5"),
+    "ru": ("cyrillic", "PP-OCRv5"),
+    "cyrillic": ("cyrillic", "PP-OCRv5"),
+    "hi": ("devanagari", "PP-OCRv5"),
+    "devanagari": ("devanagari", "PP-OCRv5"),
+    "th": ("th", "PP-OCRv5"),
+    "el": ("el", "PP-OCRv5"),
+    "ta": ("ta", "PP-OCRv5"),
+    "te": ("te", "PP-OCRv5"),
+    "cht": ("chinese_cht", "PP-OCRv4"),
+    "chinese_cht": ("chinese_cht", "PP-OCRv4"),
 }
 
 
+def _resolve_rapidocr_params(
+    lang: str,
+    *,
+    high_accuracy: bool,
+    use_gpu: bool,
+) -> dict[str, Any]:
+    """Build valid RapidOCR parameters supporting mixed EN/JA auto-detection via multilingual PP-OCRv6.
+
+    In RapidOCR 3.x, `PP-OCRv6` (`multi_PP-OCRv6_{small,medium}`) natively recognizes mixed
+    English, Japanese (Hiragana/Katakana/Kanji), Chinese, and 100+ languages in a single pass
+    without requiring manual language switching. Setting `Rec.lang_type='japan'` or
+    `ModelType.SERVER` on `PP-OCRv6` raises `Invalid OCR configuration`, so this helper pairs
+    compatible `(ocr_version, lang_type, model_type)` combinations cleanly.
+    """
+    from rapidocr import ModelType, OCRVersion  # type: ignore[import-not-found]
+
+    raw = (lang or "auto").strip().lower()
+    parts = [p.strip() for p in re.split(r"[,+/\s]+", raw) if p.strip()]
+    use_multilingual_v6 = (
+        not parts
+        or len(parts) > 1
+        or all(p in _RAPIDOCR_MULTI_LANGS for p in parts)
+    )
+
+    params: dict[str, Any] = {
+        "Global.log_level": "warning",
+        "Global.use_cls": True,
+        "EngineConfig.onnxruntime.use_cuda": use_gpu,
+    }
+
+    has_v6 = hasattr(OCRVersion, "PPOCRV6") and hasattr(ModelType, "MEDIUM")
+    if use_multilingual_v6 and has_v6:
+        model_sz = ModelType.MEDIUM if high_accuracy else ModelType.SMALL
+        params["Det.ocr_version"] = OCRVersion.PPOCRV6
+        params["Rec.ocr_version"] = OCRVersion.PPOCRV6
+        params["Det.lang_type"] = "ch"
+        params["Rec.lang_type"] = "ch"
+        params["Det.model_type"] = model_sz
+        params["Rec.model_type"] = model_sz
+        return params
+
+    # Specialized single-script or legacy RapidOCR 2.x fallback
+    if len(parts) == 1 and parts[0] in _RAPIDOCR_SPECIALIZED_LANG_MAP:
+        rapid_lang, ver_name = _RAPIDOCR_SPECIALIZED_LANG_MAP[parts[0]]
+        ocr_ver = OCRVersion.PPOCRV5 if ver_name == "PP-OCRv5" and hasattr(OCRVersion, "PPOCRV5") else OCRVersion.PPOCRV4
+        params["Rec.ocr_version"] = ocr_ver
+        params["Rec.lang_type"] = rapid_lang
+        params["Rec.model_type"] = ModelType.MOBILE
+        if high_accuracy:
+            params["Det.ocr_version"] = ocr_ver
+            params["Det.model_type"] = ModelType.SERVER
+        return params
+
+    # Legacy RapidOCR (no PP-OCRv6): PP-OCRv5 ch covers EN + CJK/Japanese in a single model
+    if hasattr(OCRVersion, "PPOCRV5"):
+        params["Det.ocr_version"] = OCRVersion.PPOCRV5
+        params["Rec.ocr_version"] = OCRVersion.PPOCRV5
+        params["Det.lang_type"] = "ch"
+        params["Rec.lang_type"] = "ch"
+        params["Det.model_type"] = ModelType.SERVER if high_accuracy else ModelType.MOBILE
+        params["Rec.model_type"] = ModelType.SERVER if high_accuracy else ModelType.MOBILE
+    return params
+
+
+def _resolve_paddleocr_lang(lang: str) -> str:
+    """Map `auto` or mixed language specs (e.g. `en,ja`) to the best PaddleOCR lang code."""
+    raw = (lang or "auto").strip().lower()
+    parts = [p.strip() for p in re.split(r"[,+/\s]+", raw) if p.strip()]
+    if not parts or "auto" in parts or "multi" in parts or "multilingual" in parts:
+        return "ch"
+    if any(p in ("ja", "jp", "japan") for p in parts):
+        return "japan"
+    return parts[0]
+
+
 class PaddleOCRService:
-    """Lazy-loading OCR wrapper supporting fast RapidOCR (ONNX Runtime, default), server-model retry, and PaddleOCR."""
+    """Lazy-loading OCR wrapper supporting fast RapidOCR (multilingual PP-OCRv6 ONNX, default), retry, and PaddleOCR."""
 
     def __init__(self, config: OCRConfig | None = None) -> None:
         self.config = config or OCRConfig()
@@ -528,28 +614,21 @@ class PaddleOCRService:
         self._paddle_fallback_failed: bool = False
 
     def _init_rapidocr_server(self) -> Any | None:
-        """Lazily initialize higher-accuracy RapidOCR SERVER models for quality-triggered retries."""
+        """Lazily initialize higher-accuracy RapidOCR model (PP-OCRv6 MEDIUM / PP-OCRv5 SERVER) for retries."""
         if self._server_engine is not None:
             return self._server_engine
         if self._server_engine_failed:
             return None
 
         use_gpu = self.config.device == "cuda"
-        lang_key = (self.config.lang or "en").strip().lower()
-        rapid_lang = _RAPIDOCR_LANG_MAP.get(lang_key)
         try:
-            from rapidocr import ModelType, RapidOCR  # type: ignore[import-not-found]
+            from rapidocr import RapidOCR  # type: ignore[import-not-found]
 
-            params: dict[str, Any] = {
-                "Global.log_level": "warning",
-                "Global.use_cls": True,
-                "Det.model_type": ModelType.SERVER,
-                "Rec.model_type": ModelType.SERVER,
-                "EngineConfig.onnxruntime.use_cuda": use_gpu,
-            }
-            if rapid_lang:
-                params["Rec.lang_type"] = rapid_lang
-
+            params = _resolve_rapidocr_params(
+                self.config.lang,
+                high_accuracy=True,
+                use_gpu=use_gpu,
+            )
             try:
                 self._server_engine = RapidOCR(params=params)
             except Exception as exc:
@@ -558,10 +637,10 @@ class PaddleOCRService:
                     self._server_engine = RapidOCR(params=params)
                 else:
                     raise exc
-            logger.info("Initialized RapidOCR SERVER retry engine (device=%s)", "cuda" if use_gpu else "cpu")
+            logger.info("Initialized high-accuracy RapidOCR retry engine (device=%s)", "cuda" if use_gpu else "cpu")
             return self._server_engine
         except Exception as exc:
-            logger.warning("RapidOCR SERVER retry model unavailable (%s).", exc)
+            logger.warning("RapidOCR high-accuracy retry model unavailable (%s).", exc)
             self._server_engine_failed = True
             return None
 
@@ -594,22 +673,17 @@ class PaddleOCRService:
             rgb.save(dst_path, format="PNG")
 
     def _init_rapidocr(self) -> bool:
-        """Initialize RapidOCR (ONNX Runtime PP-OCR models) for fast CPU/CUDA inference."""
+        """Initialize RapidOCR (ONNX Runtime multilingual PP-OCRv6 by default) for fast CPU/CUDA inference."""
         use_gpu = self.config.device == "cuda"
-        lang_key = (self.config.lang or "en").strip().lower()
-        rapid_lang = _RAPIDOCR_LANG_MAP.get(lang_key)
 
         try:
             from rapidocr import RapidOCR  # type: ignore[import-not-found]
 
-            params: dict[str, Any] = {
-                "Global.log_level": "warning",
-                "Global.use_cls": True,
-                "EngineConfig.onnxruntime.use_cuda": use_gpu,
-            }
-            if rapid_lang:
-                params["Rec.lang_type"] = rapid_lang
-
+            params = _resolve_rapidocr_params(
+                self.config.lang,
+                high_accuracy=False,
+                use_gpu=use_gpu,
+            )
             try:
                 self._engine = RapidOCR(params=params)
             except Exception as exc:
@@ -620,7 +694,11 @@ class PaddleOCRService:
                 else:
                     raise
             self._engine_kind = "rapidocr"
-            logger.info("Initialized RapidOCR (ONNX Runtime) on %s", "cuda" if use_gpu else "cpu")
+            logger.info(
+                "Initialized RapidOCR (ONNX Runtime, lang=%s) on %s",
+                self.config.lang,
+                "cuda" if use_gpu else "cpu",
+            )
             return True
         except ImportError:
             pass
@@ -675,6 +753,8 @@ class PaddleOCRService:
             except Exception as exc:  # pragma: no cover - runtime env dependent
                 logger.warning("PPStructureV3 init failed (%s); falling back to PaddleOCR.", exc)
 
+        paddle_lang = _resolve_paddleocr_lang(self.config.lang)
+
         # 2) Try legacy PPStructure (PaddleOCR 2.x)
         if self.config.use_structure_v3 and hasattr(paddleocr, "PPStructure"):
             try:
@@ -682,7 +762,7 @@ class PaddleOCRService:
                     table=True,
                     ocr=True,
                     show_log=False,
-                    lang=self.config.lang,
+                    lang=paddle_lang,
                     use_gpu=use_gpu,
                     enable_mkldnn=False,
                 )
@@ -695,7 +775,7 @@ class PaddleOCRService:
         # 3) Standard PaddleOCR (works in both 2.x and 3.x)
         try:
             ocr_kwargs: dict[str, Any] = {
-                "lang": self.config.lang,
+                "lang": paddle_lang,
                 "device": device_str,
             }
             if not use_gpu:
@@ -705,7 +785,7 @@ class PaddleOCRService:
         except TypeError:
             self._engine = paddleocr.PaddleOCR(
                 use_angle_cls=True,
-                lang=self.config.lang,
+                lang=paddle_lang,
                 use_gpu=use_gpu,
                 enable_mkldnn=False,
                 show_log=False,

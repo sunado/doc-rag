@@ -85,7 +85,8 @@ class OCRConfig(BaseModel):
     enabled: bool = True
     engine: Literal["rapidocr", "paddleocr", "auto"] = "rapidocr"
     device: Literal["cpu", "cuda"] = "cpu"
-    lang: str = "en"
+    # "auto" uses RapidOCR multilingual PP-OCRv6 (auto-detects mixed EN + JA + ZH + 100+ langs)
+    lang: str = "auto"
     use_structure_v3: bool = True
     use_llm_tool_calling: bool = True
     auto_fallback_unparsed: bool = True
@@ -128,6 +129,10 @@ class IndexingConfig(BaseModel):
     kg_cache_enabled: bool = True
     # Parallel KG LLM workers (0 = auto: 4 on cuda llama-server, 1 on cpu / llama-cpp-python)
     kg_concurrency: int = 0
+    # Heuristic KG language configs: ["auto"] auto-detects (e.g. en + ja), or pin ["en"], ["en", "ja"], etc.
+    kg_languages: list[str] = Field(default_factory=lambda: ["auto"])
+    # Optional custom directory of `<lang>.toml` files to override or extend built-in language rules
+    kg_language_rules_dir: str = ""
 
     def effective_kg_concurrency(self, llm_config: LLMConfig) -> int:
         if llm_config.backend != "llama-server":
@@ -257,12 +262,18 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_OCR_RETRY_LLM_BASE_URL": ("ocr", "retry_llm_base_url"),
         "DOC_RAG_KG_CONCURRENCY": ("indexing", "kg_concurrency"),
         "DOC_RAG_KG_BATCH_CHARS": ("indexing", "kg_batch_chars"),
+        "DOC_RAG_KG_LANGUAGE_RULES_DIR": ("indexing", "kg_language_rules_dir"),
         "DOC_RAG_SEARCH_GRAPH_WEIGHT": ("search", "graph_weight"),
     }
     for env_key, (section, field_name) in mapping.items():
         val = os.environ.get(env_key)
         if val is not None and val != "":
             data.setdefault(section, {})[field_name] = val
+    kg_langs_env = os.environ.get("DOC_RAG_KG_LANGUAGES")
+    if kg_langs_env is not None and kg_langs_env.strip():
+        langs = [part.strip() for part in kg_langs_env.split(",") if part.strip()]
+        if langs:
+            data.setdefault("indexing", {})["kg_languages"] = langs
     if "DOC_RAG_DEVICE" in os.environ and "DOC_RAG_OCR_DEVICE" not in os.environ:
         dev = os.environ["DOC_RAG_DEVICE"].strip().lower()
         if dev in ("cpu", "cuda"):

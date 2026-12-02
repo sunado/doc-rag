@@ -19,9 +19,11 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Sequence
 
 from doc_rag.config import IndexingConfig
+from doc_rag.kg.languages import MergedLanguageRules, resolve_language_rules_for_text
 from doc_rag.llm.client import LLMClient
 from doc_rag.models import ChunkRecord, EntityItem, KGExtractionResult, RelationItem
 
@@ -29,151 +31,20 @@ logger = logging.getLogger(__name__)
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 _CAPITALIZED_PHRASE_RE = re.compile(
-    r"\b([A-Z][A-Za-z0-9_-]+(?:\s+[A-Z][A-Za-z0-9_-]+){0,3})\b"
+    r"\b([A-Z][A-Za-z0-9_'-]+(?:\s+(?:(?:&|and|of|for)\s+)?[A-Z][A-Za-z0-9_'-]+){0,3})\b"
 )
 _BACKTICK_TERM_RE = re.compile(r"`([A-Za-z0-9_./:-]{2,50})`")
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$", re.MULTILINE)
-_TABLE_ROW_RE = re.compile(r"^\|\s*([^|\n]+?)\s*\|", re.MULTILINE)
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
-
-_STOP_ENTITIES = {
-    "the",
-    "this",
-    "that",
-    "these",
-    "those",
-    "how",
-    "what",
-    "when",
-    "where",
-    "who",
-    "why",
-    "which",
-    "in",
-    "on",
-    "at",
-    "to",
-    "for",
-    "of",
-    "by",
-    "an",
-    "as",
-    "and",
-    "or",
-    "but",
-    "if",
-    "is",
-    "are",
-    "was",
-    "were",
-    "be",
-    "do",
-    "does",
-    "did",
-    "has",
-    "have",
-    "had",
-    "can",
-    "will",
-    "not",
-    "no",
-    "yes",
-    "you",
-    "your",
-    "we",
-    "our",
-    "they",
-    "their",
-    "he",
-    "she",
-    "it",
-    "its",
-    "my",
-    "all",
-    "any",
-    "some",
-    "many",
-    "most",
-    "more",
-    "only",
-    "just",
-    "even",
-    "also",
-    "now",
-    "then",
-    "here",
-    "there",
-    "stop",
-    "use",
-    "add",
-    "check",
-    "work",
-    "start",
-    "keep",
-    "make",
-    "let",
-    "talk",
-    "however",
-    "instead",
-    "despite",
-    "since",
-    "until",
-    "after",
-    "before",
-    "below",
-    "above",
-    "with",
-    "from",
-    "into",
-    "about",
-    "other",
-    "each",
-    "every",
-    "both",
-    "very",
-    "much",
-    "well",
-    "still",
-    "please",
-    "important",
-    "example",
-    "examples",
-    "total",
-    "legend",
-    "standard",
-    "annex",
-    "withdrawn",
-    "page",
-    "sheet",
-    "table",
-    "section",
-    "document",
-    "figure",
-    "note",
-    "summary",
-    "overview",
-    "introduction",
-    "conclusion",
-    "monday",
-    "tuesday",
-    "wednesday",
-    "thursday",
-    "friday",
-    "saturday",
-    "sunday",
-    "january",
-    "february",
-    "march",
-    "april",
-    "may",
-    "june",
-    "july",
-    "august",
-    "september",
-    "october",
-    "november",
-    "december",
-}
+_TABLE_LINE_RE = re.compile(r"^\|(.+)\|\s*$", re.MULTILINE)
+_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9_]+|[\u30a0-\u30ff\u30fc\u4e00-\u9fff\u3005]+|[\u3040-\u309f]+"
+)
+_FILENAME_NOISE_RE = re.compile(
+    r"\.(?:pdf|docx?|xlsx?|pptx?|txt|md|csv|html?|xml|json|ya?ml|png|jpe?g|gif|svg)$",
+    re.IGNORECASE,
+)
+_ALL_CAPS_ACRONYM_RE = re.compile(r"^[A-Z][A-Z0-9]{1,9}(?:[-/][A-Z0-9]{1,6})?$")
+_ASCII_WORD_CHAR_RE = re.compile(r"[a-z0-9_]")
 
 _KG_VERBOSE_SYSTEM_PROMPT = (
     "You extract a compact Knowledge Graph from a document chunk. "
@@ -305,56 +176,423 @@ def should_use_heuristic_routing(text: str, config: IndexingConfig) -> tuple[boo
     return (False, "")
 
 
+def _normalize_heading_entity(raw_heading: str, rules: MergedLanguageRules) -> str:
+    """Clean a Markdown heading / section title and unwrap sheet/section wrappers."""
+    # Preserve quotes/brackets until heading_unwrap runs (e.g. `Sheet 'Roadmap'`, `シート「計画」`)
+    clean = " ".join(raw_heading.replace("\u3000", " ").strip().strip("*_#:-").split())
+    if not clean:
+        return ""
+    for pat in rules.heading_unwrap:
+        m = pat.match(clean)
+        if m:
+            clean = " ".join(m.group(1).strip().split())
+            break
+    return clean.strip(rules.trim_chars or "*_#:-").strip()
+
+
+def _is_noise_entity(clean: str, rules: MergedLanguageRules) -> bool:
+    """Return True if `clean` is structural, positional, filename, boilerplate, or stopword noise."""
+    if len(clean) < 2 or len(clean) > 64:
+        return True
+    low = clean.lower()
+    if low in rules.stop_entities or low.isdigit():
+        return True
+    for pat in rules.structural_noise:
+        if pat.match(clean):
+            return True
+    if _FILENAME_NOISE_RE.search(clean):
+        return True
+    if any(marker in low for marker in rules.boilerplate_contains):
+        return True
+    # Reject punctuation-heavy or non-alphanumeric junk (note: Kanji/Kana return True for isalnum)
+    alnum_cnt = sum(1 for ch in clean if ch.isalnum())
+    if alnum_cnt < 2 or (alnum_cnt / len(clean)) < 0.5:
+        return True
+    return False
+
+
+def _is_sentence_start(text: str, pos: int) -> bool:
+    """Check whether character offset `pos` starts a sentence, line, heading, bullet, or table cell."""
+    i = pos - 1
+    while i >= 0 and text[i] in " \t\u3000\"'\u201c\u2018([*-_\u2022「『【（":
+        i -= 1
+    if i < 0:
+        return True
+    if text[i] in "\n\r.!?:;|#。！？：；":
+        return True
+    # Numbered list prefix like `1)` or `1.`
+    if text[i] in (")", "）") and i > 0 and text[i - 1].isdigit():
+        return True
+    return False
+
+
+def _clean_phrase(raw: str, rules: MergedLanguageRules) -> str:
+    """Trim punctuation and leading/trailing stop/connector words from a candidate phrase."""
+    trim = rules.trim_chars or "*_#:-,.;|\"'\u201c\u201d\u2018\u2019()[]"
+    clean = " ".join(raw.replace("\u3000", " ").strip().strip(trim).split())
+    if not clean:
+        return ""
+    parts = clean.split()
+    if len(parts) > 1:
+        while len(parts) > 1 and parts[0].lower() in rules.leading_strip_words:
+            parts.pop(0)
+        while len(parts) > 1 and parts[-1].lower() in rules.trailing_connectors:
+            parts.pop()
+        return " ".join(parts)
+    # For non-spaced scripts (e.g. Japanese), trim multi-char trailing relational phrases
+    if not clean.isascii():
+        for suffix in ("について", "における", "に対する", "による", "として", "など"):
+            if clean.endswith(suffix) and len(clean) - len(suffix) >= 2:
+                clean = clean[: -len(suffix)].strip(trim)
+    return clean
+
+
+def _has_intrinsic_entity_shape(term: str, rules: MergedLanguageRules) -> bool:
+    """Return True if a single token has acronym, CamelCase, standard-code, or tech-identifier shape."""
+    if _ALL_CAPS_ACRONYM_RE.match(term):
+        return True
+    for pat in rules.tech_patterns:
+        if pat.fullmatch(term):
+            return True
+    has_alpha = any(ch.isalpha() for ch in term)
+    has_digit = any(ch.isdigit() for ch in term)
+    if has_alpha and has_digit:
+        return True
+    return False
+
+
+def _infer_heuristic_entity_type(
+    name: str,
+    rules: MergedLanguageRules,
+    default: str = "CONCEPT",
+) -> str:
+    if default == "SECTION":
+        return "SECTION"
+    for pat in rules.metric_patterns:
+        if pat.search(name):
+            return "METRIC"
+    for pat in rules.org_patterns:
+        if pat.search(name):
+            return "ORG"
+    if default and default != "CONCEPT":
+        return default
+    for pat in rules.tech_patterns:
+        if pat.fullmatch(name):
+            return "TECH"
+    return default
+
+
+def _entity_in_text(norm_name: str, text_lower: str) -> bool:
+    """Boundary-aware check for whether a normalized entity appears in a lowercased sentence/row.
+
+    Uses ASCII word boundaries only on ASCII edges so English tokens avoid partial-word matches
+    (`soc` != `social`) while Japanese/CJK entities match cleanly inside unspaced prose.
+    """
+    if not norm_name or norm_name not in text_lower:
+        return False
+    left = r"(?<![a-z0-9_])" if _ASCII_WORD_CHAR_RE.match(norm_name[0]) else ""
+    right = r"(?![a-z0-9_])" if _ASCII_WORD_CHAR_RE.match(norm_name[-1]) else ""
+    if not left and not right:
+        return True
+    return re.search(f"{left}{re.escape(norm_name)}{right}", text_lower) is not None
+
+
 def extract_kg_heuristic(
     text: str,
     section_title: str = "",
     max_entities: int = 12,
+    *,
+    languages: Sequence[str] | None = None,
+    rules_dir: Path | str | None = None,
 ) -> KGExtractionResult:
-    """Fast deterministic KG extractor used when LLM extraction is disabled, routed, or offline."""
+    """Fast deterministic KG extractor driven by per-language TOML rule configs (`en.toml`, `ja.toml`, ...).
+
+    Filters structural/positional mega-hubs (`Page 1`, `第1章`, `表1`, `Theorem`, sentence-initial
+    stopwords), extracts technical identifiers, standards, organizations, Japanese compounds/Katakana,
+    acronym definitions, table-row subjects, and multi-word/mid-sentence proper nouns, and builds
+    sentence/row-scoped relations instead of anchoring everything to a global section/page hub.
+    """
+    probe_text = f"{section_title}\n{text}" if section_title else text
+    rules = resolve_language_rules_for_text(
+        probe_text,
+        languages=languages,
+        rules_dir=rules_dir,
+    )
+
     candidates: dict[str, EntityItem] = {}
+    scores: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    first_order: dict[str, int] = {}
+    section_norms: set[str] = set()
+    seq = 0
 
-    def _add(name: str, etype: str, desc: str = "") -> None:
-        clean = " ".join(name.strip().strip("*_#:-").split())
-        if len(clean) < 2 or len(clean) > 64:
-            return
+    def _add(
+        name: str,
+        etype: str,
+        desc: str = "",
+        *,
+        priority: float = 1.5,
+        is_heading: bool = False,
+    ) -> str | None:
+        nonlocal seq
+        clean = (
+            _normalize_heading_entity(name, rules)
+            if is_heading
+            else _clean_phrase(name, rules)
+        )
+        if _is_noise_entity(clean, rules):
+            return None
         norm = clean.lower()
-        if norm in _STOP_ENTITIES or norm.isdigit():
-            return
-        if norm not in candidates and len(candidates) < max_entities:
-            candidates[norm] = EntityItem(name=clean, entity_type=etype, description=desc)
+        if is_heading and norm in rules.generic_table_headers:
+            return None
+        counts[norm] = counts.get(norm, 0) + 1
+        inferred_type = _infer_heuristic_entity_type(clean, rules, default=etype)
+        if norm not in candidates:
+            # Cap SECTION entities so headings do not crowd out domain concepts
+            if is_heading and len(section_norms) >= 2:
+                return None
+            candidates[norm] = EntityItem(name=clean, entity_type=inferred_type, description=desc)
+            scores[norm] = priority
+            first_order[norm] = seq
+            seq += 1
+            if is_heading:
+                section_norms.add(norm)
+        else:
+            scores[norm] = max(scores[norm], priority)
+            # Upgrade generic CONCEPT to a more specific non-SECTION type if discovered
+            existing = candidates[norm]
+            if existing.entity_type == "CONCEPT" and inferred_type not in ("CONCEPT", "SECTION"):
+                existing.entity_type = inferred_type
+            if not is_heading and norm in section_norms:
+                # Entity also appears in body text; treat as domain concept rather than pure heading
+                section_norms.discard(norm)
+                if existing.entity_type == "SECTION":
+                    existing.entity_type = inferred_type if inferred_type != "SECTION" else "CONCEPT"
+        return norm
 
+    # 1) Meaningful non-generic headings (drops `Page N`, `第1章`, `表1`, raw filenames)
     if section_title:
-        _add(section_title, "SECTION", "Document section heading")
-
+        _add(section_title, "SECTION", "Document section heading", priority=1.4, is_heading=True)
     for h in _HEADING_RE.findall(text):
-        _add(h, "SECTION", "Markdown heading")
+        _add(h, "SECTION", "Markdown heading", priority=1.4, is_heading=True)
 
-    for term in _BACKTICK_TERM_RE.findall(text):
-        _add(term, "TECH", "Code or technical identifier")
+    # Strip filename heading lines (e.g. `# report.pdf`) so filename fragments don't leak into body extractors
+    body_text = "\n".join(
+        ln
+        for ln in text.splitlines()
+        if not (ln.lstrip().startswith("#") and _FILENAME_NOISE_RE.search(ln.strip()))
+    )
 
-    for first_cell in _TABLE_ROW_RE.findall(text):
-        cell = first_cell.strip()
-        if cell and not set(cell) <= {"-", ":"}:
-            _add(cell, "CONCEPT", "Table entry")
+    # 2) Backtick code/technical identifiers
+    for term in _BACKTICK_TERM_RE.findall(body_text):
+        _add(term, "TECH", "Code or technical identifier", priority=3.2)
 
-    for phrase in _CAPITALIZED_PHRASE_RE.findall(text):
-        _add(phrase, "CONCEPT", "Named term in document")
-
-    entities = list(candidates.values())
-    relations: list[RelationItem] = []
-
-    # Link entities that co-occur in the same chunk (anchored by first/section entity)
-    if len(entities) >= 2:
-        anchor = entities[0]
-        for other in entities[1 : min(len(entities), 8)]:
-            relations.append(
-                RelationItem(
-                    source=anchor.name,
-                    target=other.name,
-                    relation_type="MENTIONS_WITH",
-                    description=f"Co-occurs in section '{section_title or anchor.name}'",
-                    weight=0.7,
+    # 3) Explicit acronym definitions: `Full Name (ACRONYM)` / `正式名称（ACRONYM）` & reverse
+    explicit_rels: list[tuple[str, str, str, str, float]] = []
+    for pat in rules.acronym_def_patterns:
+        for full_name, abbr in pat.findall(body_text):
+            n_full = _add(full_name, "CONCEPT", f"Expanded form of {abbr}", priority=3.2)
+            n_abbr = _add(abbr, "TECH", f"Abbreviation for {full_name.strip()}", priority=3.2)
+            if n_full and n_abbr and n_full != n_abbr:
+                explicit_rels.append(
+                    (n_abbr, "ABBREVIATION_OF", n_full, f"{abbr} stands for {full_name.strip()}", 1.2)
                 )
+
+    for pat in rules.acronym_rev_def_patterns:
+        for abbr, expansion in pat.findall(body_text):
+            exp_clean = expansion.strip()
+            exp_words = exp_clean.split()
+            valid_expansion = (2 <= len(exp_words) <= 8) or (
+                not exp_clean.isascii() and 2 <= len(exp_clean) <= 30
+            )
+            if valid_expansion:
+                n_abbr = _add(abbr, "TECH", f"Defined as {exp_clean}", priority=3.0)
+                n_exp = _add(exp_clean, "CONCEPT", f"Definition of {abbr}", priority=2.4)
+                if n_abbr and n_exp and n_abbr != n_exp:
+                    explicit_rels.append(
+                        (n_abbr, "ABBREVIATION_OF", n_exp, f"{abbr} means {exp_clean}", 1.1)
+                    )
+
+    # 4) Language-configured regex extractors (standards, tech identifiers, Japanese orgs/compounds/Katakana)
+    #    Use span-overlap suppression ordered by (priority DESC, span length DESC) so compound
+    #    entities (e.g. `株式会社サンプル`, `セキュリティ対策`) do not split into noisy sub-spans.
+    extractor_matches: list[tuple[float, int, int, int, str, str, str]] = []
+    for ex in rules.extractors:
+        for m in ex.pattern.finditer(body_text):
+            grp_idx = 1 if m.lastindex and m.lastindex >= 1 else 0
+            raw_val = m.group(grp_idx)
+            if not raw_val:
+                continue
+            if ex.reject_regex is not None and ex.reject_regex.search(raw_val.strip()):
+                continue
+            s, e = m.span(grp_idx)
+            extractor_matches.append((ex.priority, e - s, s, e, raw_val, ex.entity_type, ex.description))
+
+    extractor_matches.sort(key=lambda item: (item[0], item[1], -item[2]), reverse=True)
+    covered_spans: list[tuple[int, int]] = []
+    for prio, _slen, s, e, raw_val, etype, desc in extractor_matches:
+        if any(s < ce and cs < e for cs, ce in covered_spans):
+            continue
+        added = _add(raw_val, etype, desc, priority=prio)
+        if added is not None:
+            covered_spans.append((s, e))
+
+    # 5) Markdown table rows: extract column-1 subject and link to specific terms in the same row
+    table_row_subjects: list[tuple[str, str]] = []
+    for line_match in _TABLE_LINE_RE.finditer(body_text):
+        raw_row = line_match.group(1)
+        low_row = raw_row.lower()
+        if any(marker in low_row for marker in rules.boilerplate_contains):
+            continue
+        cells = [c.strip() for c in raw_row.split("|")]
+        if not cells or all(set(c) <= {"-", ":", " "} for c in cells):
+            continue
+        first_cell = cells[0]
+        if first_cell and len(first_cell.split()) <= 6:
+            fc_clean = _clean_phrase(first_cell, rules)
+            if (
+                fc_clean
+                and fc_clean.lower() not in rules.generic_table_headers
+                and not _is_noise_entity(fc_clean, rules)
+            ):
+                subj_norm = _add(fc_clean, "CONCEPT", "Table entry", priority=2.6)
+                rest_text = " ".join(c for c in cells[1:] if c)
+                if subj_norm and rest_text:
+                    table_row_subjects.append((subj_norm, rest_text))
+
+    # 6) English / Latin capitalized phrases & proper nouns (reject sentence-initial plain single words!)
+    if rules.enable_english_capitalized:
+        for m in _CAPITALIZED_PHRASE_RE.finditer(body_text):
+            ms, me = m.span(1)
+            # Skip tokens strictly covered by a higher-precision extractor span (e.g. `NIST` inside `NIST 800-171A`)
+            if any(cs <= ms and me <= ce for cs, ce in covered_spans):
+                continue
+            raw_phrase = m.group(1)
+            cleaned = _clean_phrase(raw_phrase, rules)
+            if not cleaned or _is_noise_entity(cleaned, rules):
+                continue
+            words = cleaned.split()
+            if len(words) >= 2:
+                if all(
+                    w.lower() in rules.stop_entities or w.lower() in rules.leading_strip_words
+                    for w in words
+                ):
+                    continue
+                _add(cleaned, "CONCEPT", "Named term in document", priority=2.4)
+            else:
+                token = words[0]
+                if _has_intrinsic_entity_shape(token, rules):
+                    _add(token, "TECH", "Technical term or acronym", priority=2.6)
+                elif not _is_sentence_start(body_text, m.start()):
+                    if token.lower() not in rules.generic_table_headers:
+                        _add(token, "CONCEPT", "Named term in document", priority=1.3)
+
+    if not candidates:
+        return KGExtractionResult(entities=[], relations=[])
+
+    # Rank candidates by specificity + within-chunk frequency and keep top `max_entities`
+    ranked_norms = sorted(
+        candidates.keys(),
+        key=lambda n: (
+            scores[n] + 0.45 * min(4, counts.get(n, 1) - 1),
+            -first_order[n],
+        ),
+        reverse=True,
+    )[:max_entities]
+    kept_set = set(ranked_norms)
+    entities = [candidates[n] for n in ranked_norms]
+
+    # Build high-precision, non-hub relations
+    relations: list[RelationItem] = []
+    seen_rel_keys: set[tuple[str, str, str]] = set()
+    max_rels = 12
+
+    def _add_rel(src_norm: str, rtype: str, tgt_norm: str, desc: str, weight: float) -> None:
+        if len(relations) >= max_rels:
+            return
+        if src_norm == tgt_norm or src_norm not in kept_set or tgt_norm not in kept_set:
+            return
+        if rtype in ("CO_OCCURS_WITH", "MENTIONS_WITH"):
+            pair = (min(src_norm, tgt_norm), rtype, max(src_norm, tgt_norm))
+        else:
+            pair = (src_norm, rtype, tgt_norm)
+        if pair in seen_rel_keys:
+            return
+        seen_rel_keys.add(pair)
+        relations.append(
+            RelationItem(
+                source=candidates[src_norm].name,
+                target=candidates[tgt_norm].name,
+                relation_type=rtype,
+                description=desc,
+                weight=weight,
+            )
+        )
+
+    # 1) Typed acronym relations
+    for src_n, rtype, tgt_n, desc, wt in explicit_rels:
+        _add_rel(src_n, rtype, tgt_n, desc, wt)
+
+    content_norms = [n for n in ranked_norms if n not in section_norms]
+    kept_section_norms = [n for n in ranked_norms if n in section_norms]
+
+    # 2) Same-table-row relations (row subject -> entities mentioned in that row)
+    for subj_norm, rest_text in table_row_subjects:
+        if subj_norm not in kept_set or len(relations) >= max_rels:
+            continue
+        rest_low = rest_text.lower()
+        row_hits = [n for n in content_norms if n != subj_norm and _entity_in_text(n, rest_low)]
+        for tgt_n in row_hits[:4]:
+            _add_rel(
+                subj_norm,
+                "REFERENCES",
+                tgt_n,
+                f"Table row for '{candidates[subj_norm].name}' mentions '{candidates[tgt_n].name}'",
+                0.9,
+            )
+
+    # 3) Sentence-level co-occurrence among content (non-SECTION) entities
+    if len(content_norms) >= 2 and len(relations) < max_rels:
+        for sent in rules.sentence_split_re.split(text):
+            sent_strip = sent.strip()
+            if not sent_strip or sent_strip.startswith("|") or sent_strip.startswith("#"):
+                continue
+            sent_low = sent_strip.lower()
+            in_sent = [n for n in content_norms if _entity_in_text(n, sent_low)]
+            if len(in_sent) >= 2:
+                for a, b in zip(in_sent[:4], in_sent[1:4]):
+                    _add_rel(
+                        a,
+                        "CO_OCCURS_WITH",
+                        b,
+                        f"Co-occurs in sentence mentioning '{candidates[a].name}' and '{candidates[b].name}'",
+                        0.8,
+                    )
+            if len(relations) >= max_rels:
+                break
+
+    # 4) Fallback if prose/list had entities on separate lines with no sentence/table relations yet
+    if not relations and len(content_norms) >= 2:
+        anchor = content_norms[0]
+        for other in content_norms[1:5]:
+            _add_rel(
+                anchor,
+                "MENTIONS_WITH",
+                other,
+                f"Co-occurs in chunk with '{candidates[anchor].name}'",
+                0.6,
+            )
+
+    # 5) Lightweight IN_SECTION edges (at most 2 top content entities -> meaningful section)
+    if kept_section_norms and content_norms and len(relations) < max_rels:
+        sec_norm = kept_section_norms[0]
+        for ent_n in content_norms[:2]:
+            _add_rel(
+                ent_n,
+                "IN_SECTION",
+                sec_norm,
+                f"Appears under section '{candidates[sec_norm].name}'",
+                0.35,
             )
 
     return KGExtractionResult(entities=entities, relations=relations)
@@ -515,6 +753,9 @@ def _attribute_batch_result(
     batch_chunks: list[ChunkRecord],
     batch_result: KGExtractionResult,
     max_entities_per_chunk: int,
+    *,
+    languages: Sequence[str] | None = None,
+    rules_dir: Path | str | None = None,
 ) -> list[KGExtractionResult]:
     """Map entities and relations extracted from a multi-chunk batch back to constituent chunks."""
     if len(batch_chunks) == 1:
@@ -585,6 +826,8 @@ def _attribute_batch_result(
                     ch.content,
                     section_title=ch.position.section_title,
                     max_entities=max_entities_per_chunk,
+                    languages=languages,
+                    rules_dir=rules_dir,
                 )
             )
         else:
@@ -714,6 +957,15 @@ class KnowledgeGraphExtractor:
                 self._llm_failed_once = True
         return None
 
+    def _extract_heuristic(self, chunk_text: str, section_title: str = "") -> KGExtractionResult:
+        return extract_kg_heuristic(
+            chunk_text,
+            section_title=section_title,
+            max_entities=self.config.max_entities_per_chunk,
+            languages=self.config.kg_languages,
+            rules_dir=self.config.kg_language_rules_dir or None,
+        )
+
     def extract(self, chunk_text: str, section_title: str = "") -> KGExtractionResult:
         """Extract KG entities & relations for a single chunk text."""
         if (
@@ -721,19 +973,11 @@ class KnowledgeGraphExtractor:
             or self.llm_client is None
             or self._llm_failed_once
         ):
-            return extract_kg_heuristic(
-                chunk_text,
-                section_title=section_title,
-                max_entities=self.config.max_entities_per_chunk,
-            )
+            return self._extract_heuristic(chunk_text, section_title=section_title)
 
         routed, _ = should_use_heuristic_routing(chunk_text, self.config)
         if routed:
-            return extract_kg_heuristic(
-                chunk_text,
-                section_title=section_title,
-                max_entities=self.config.max_entities_per_chunk,
-            )
+            return self._extract_heuristic(chunk_text, section_title=section_title)
 
         parsed = self._extract_llm_text(
             text=chunk_text,
@@ -743,11 +987,7 @@ class KnowledgeGraphExtractor:
         if parsed is not None:
             return parsed
 
-        return extract_kg_heuristic(
-            chunk_text,
-            section_title=section_title,
-            max_entities=self.config.max_entities_per_chunk,
-        )
+        return self._extract_heuristic(chunk_text, section_title=section_title)
 
     def _build_llm_batches(
         self,
@@ -814,11 +1054,7 @@ class KnowledgeGraphExtractor:
         ):
             stats.heuristic_routed = len(chunks)
             return [
-                extract_kg_heuristic(
-                    c.content,
-                    section_title=c.position.section_title,
-                    max_entities=self.config.max_entities_per_chunk,
-                )
+                self._extract_heuristic(c.content, section_title=c.position.section_title)
                 for c in chunks
             ]
 
@@ -827,10 +1063,9 @@ class KnowledgeGraphExtractor:
             routed, _ = should_use_heuristic_routing(ch.content, self.config)
             if routed:
                 stats.heuristic_routed += 1
-                results[idx] = extract_kg_heuristic(
+                results[idx] = self._extract_heuristic(
                     ch.content,
                     section_title=ch.position.section_title,
-                    max_entities=self.config.max_entities_per_chunk,
                 )
             else:
                 llm_candidates.append((idx, ch))
@@ -860,10 +1095,9 @@ class KnowledgeGraphExtractor:
                 return [
                     (
                         orig_idx,
-                        extract_kg_heuristic(
+                        self._extract_heuristic(
                             ch.content,
                             section_title=ch.position.section_title,
-                            max_entities=self.config.max_entities_per_chunk,
                         ),
                     )
                     for orig_idx, ch in batch
@@ -873,6 +1107,8 @@ class KnowledgeGraphExtractor:
                 batch_chunks=batch_chunks,
                 batch_result=parsed,
                 max_entities_per_chunk=self.config.max_entities_per_chunk,
+                languages=self.config.kg_languages,
+                rules_dir=self.config.kg_language_rules_dir or None,
             )
             return [(orig_idx, res) for (orig_idx, _), res in zip(batch, attributed)]
 
@@ -890,10 +1126,9 @@ class KnowledgeGraphExtractor:
         return [
             r
             if r is not None
-            else extract_kg_heuristic(
+            else self._extract_heuristic(
                 chunks[i].content,
                 section_title=chunks[i].position.section_title,
-                max_entities=self.config.max_entities_per_chunk,
             )
             for i, r in enumerate(results)
         ]

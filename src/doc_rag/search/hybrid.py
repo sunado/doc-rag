@@ -71,17 +71,40 @@ class HybridSearchEngine:
         triples: list[dict[str, Any]] = []
         if use_graph and query_vec is not None:
             seed_entities: list[int] = []
+            seed_weights: dict[int, float] = {}
             seen_eids: set[int] = set()
-            for eid in self.store.search_entities_by_text(query, limit=8):
-                if eid not in seen_eids:
-                    seen_eids.add(eid)
-                    seed_entities.append(eid)
-            for eid, _dist in self.store.search_vector_entities(query_vec, top_k=8):
-                if eid not in seen_eids:
-                    seen_eids.add(eid)
-                    seed_entities.append(eid)
 
-            graph_data = self.store.expand_graph(seed_entities, hops=self.config.graph_hops)
+            text_eids = self.store.search_entities_by_text(query, limit=8)
+            for rank, eid in enumerate(text_eids):
+                weight = 1.0 / (1.0 + 0.15 * rank)
+                if eid not in seen_eids:
+                    seen_eids.add(eid)
+                    seed_entities.append(eid)
+                seed_weights[eid] = max(seed_weights.get(eid, 0.0), weight)
+
+            vec_ent_rows = self.store.search_vector_entities(query_vec, top_k=8)
+            for rank, (eid, dist) in enumerate(vec_ent_rows):
+                # Convert sqlite-vec L2 distance (on unit-normalized vectors) to cosine-like similarity
+                sim = max(0.0, 1.0 - 0.5 * dist * dist) if dist <= 2.0 else (1.0 / (1.0 + dist))
+                if eid in seen_eids:
+                    seed_weights[eid] = min(1.5, seed_weights[eid] + 0.5 * sim)
+                    continue
+                # Skip very weak vector-only entity matches when we already have strong seeds
+                if seed_entities and sim < 0.35:
+                    continue
+                seen_eids.add(eid)
+                seed_entities.append(eid)
+                seed_weights[eid] = max(0.15, sim * (0.9 / (1.0 + 0.1 * rank)))
+
+            try:
+                graph_data = self.store.expand_graph(
+                    seed_entities,
+                    hops=self.config.graph_hops,
+                    seed_weights=seed_weights,
+                )
+            except TypeError:
+                graph_data = self.store.expand_graph(seed_entities, hops=self.config.graph_hops)
+
             graph_chunk_scores: dict[int, float] = graph_data["chunk_scores"]
             graph_sorted = sorted(graph_chunk_scores.items(), key=lambda kv: kv[1], reverse=True)[:pool_k]
             graph_ranks = {cid: rank for rank, (cid, _sc) in enumerate(graph_sorted, start=1)}

@@ -69,7 +69,8 @@ enabled = true
 engine = "rapidocr"
 # Hardware for OCR: "cpu" or "cuda"
 device = "cpu"
-lang = "en"
+# "auto" uses RapidOCR multilingual PP-OCRv6 (reads mixed EN + JA + ZH + 100+ languages automatically)
+lang = "auto"
 # Used only when engine = "paddleocr"
 use_structure_v3 = true
 # Always invoke OCR through LLM tool calls during indexing
@@ -115,6 +116,10 @@ kg_skip_tables = true
 kg_cache_enabled = true
 # Optimization 4: Parallel LLM workers for KG extraction (0 = auto: 4 on cuda, 1 on cpu)
 kg_concurrency = 0
+# Language rule configs for heuristic KG extraction: ["auto"] auto-detects (e.g. en + ja), or pin ["en", "ja"]
+kg_languages = ["auto"]
+# Optional directory of custom `<lang>.toml` files overriding/extending built-in src/doc_rag/kg/languages/*.toml
+kg_language_rules_dir = ""
 
 [search]
 top_k = 8

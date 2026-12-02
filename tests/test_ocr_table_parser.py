@@ -121,3 +121,30 @@ def test_assess_ocr_quality_flags_low_confidence_for_retry() -> None:
     q_good = assess_ocr_quality(good_dets, "Security Health Model | Risk Management", min_confidence=0.82)
     assert q_good["needs_retry"] is False
     assert q_good["score"] > q_bad["score"]
+
+
+def test_mixed_en_ja_ocr_params_and_quality_scoring() -> None:
+    from doc_rag.ocr.paddle_ocr import (
+        _resolve_paddleocr_lang,
+        _resolve_rapidocr_params,
+        assess_ocr_quality,
+    )
+
+    for spec in ("auto", "en,ja", "ja,en", "ja", "en"):
+        p_fast = _resolve_rapidocr_params(spec, high_accuracy=False, use_gpu=False)
+        p_hi = _resolve_rapidocr_params(spec, high_accuracy=True, use_gpu=False)
+        assert p_fast["Rec.lang_type"] == "ch"
+        assert p_hi["Rec.lang_type"] == "ch"
+        assert p_fast["Rec.model_type"] != p_hi["Rec.model_type"]
+
+    assert _resolve_paddleocr_lang("auto") == "ch"
+    assert _resolve_paddleocr_lang("en,ja") == "japan"
+
+    mixed_text = "国土交通省：ISO 27001・事業継続計画（BCP）について。"
+    q = assess_ocr_quality(
+        [([[0, 0], [400, 0], [400, 30], [0, 30]], mixed_text, 0.98)],
+        mixed_text,
+        image_size=(1200, 1600),
+    )
+    assert q["needs_retry"] is False
+    assert q["issues"] == []

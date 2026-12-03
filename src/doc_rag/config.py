@@ -15,6 +15,23 @@ else:  # pragma: no cover - Python 3.10 fallback
     import tomli as tomllib
 
 
+def get_project_root() -> Path:
+    """Return the doc_rag source repository root (directory containing `pyproject.toml` / `models/`)."""
+    here = Path(__file__).resolve()
+    for parent in (here.parents[2], here.parents[1], here.parent):
+        if (parent / "pyproject.toml").exists() or (parent / "models").exists() or (parent / "doc_rag.toml").exists():
+            return parent
+    return here.parent
+
+
+def resolve_project_path(raw_path: str | Path) -> Path:
+    """Resolve a path: keep absolute/`~` paths as-is, anchor relative paths to `get_project_root()`."""
+    p = Path(raw_path).expanduser()
+    if p.is_absolute():
+        return p.resolve()
+    return (get_project_root() / p).resolve()
+
+
 class PathsConfig(BaseModel):
     temp_dir: Path = Field(default=Path(".temp"))
     data_dir: Path = Field(default=Path(".data"))
@@ -264,6 +281,13 @@ class AppConfig(BaseModel):
             self.paths.db_path = (root / self.paths.db_path).resolve()
         if not self.paths.hash_file.is_absolute():
             self.paths.hash_file = (root / self.paths.hash_file).resolve()
+
+        # Lock relative model paths (e.g. `models/embeddings`, `models/*.gguf`) to the source code directory
+        # so running `doc-rag` from another working directory never creates a new `./models/` folder.
+        if self.llm.model_path:
+            self.llm.model_path = str(resolve_project_path(self.llm.model_path))
+        if self.embedding.cache_dir:
+            self.embedding.cache_dir = str(resolve_project_path(self.embedding.cache_dir))
         return self
 
     def apply_target_sibling_layout(
@@ -376,6 +400,10 @@ def load_config(config_path: Path | None = None, base_dir: Path | None = None) -
         default_candidate = (base_dir or Path.cwd()) / "doc_rag.toml"
         if default_candidate.exists():
             chosen = default_candidate
+        elif base_dir is None:
+            project_candidate = get_project_root() / "doc_rag.toml"
+            if project_candidate.exists():
+                chosen = project_candidate
 
     if chosen is not None:
         with chosen.open("rb") as f:

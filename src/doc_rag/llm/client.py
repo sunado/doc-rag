@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from doc_rag.config import EmbeddingConfig, LLMConfig
+from doc_rag.config import EmbeddingConfig, LLMConfig, resolve_project_path
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +116,7 @@ class LLMClient:
     def health_check(self) -> tuple[bool, str]:
         """Check whether the configured llama.cpp backend is ready."""
         if self.config.backend == "llama-cpp-python":
-            model_file = Path(self.config.model_path)
+            model_file = resolve_project_path(self.config.model_path)
             try:
                 import llama_cpp  # type: ignore[import-not-found]  # noqa: F401
             except ImportError:
@@ -152,7 +152,7 @@ class LLMClient:
                 raise RuntimeError(
                     f"auto_start_server is enabled, but '{self.config.llama_server_bin}' was not found on PATH."
                 )
-            model_path = Path(self.config.model_path).expanduser().resolve()
+            model_path = resolve_project_path(self.config.model_path)
             if not model_path.exists():
                 raise FileNotFoundError(f"GGUF model not found for auto-start: {model_path}")
 
@@ -213,7 +213,7 @@ class LLMClient:
                 "Alternatively use the default backend='llama-server' with standard llama.cpp binaries."
             ) from exc
 
-        model_file = Path(self.config.model_path).expanduser().resolve()
+        model_file = resolve_project_path(self.config.model_path)
         if not model_file.exists():
             raise FileNotFoundError(f"GGUF model file not found: {model_file}")
 
@@ -517,7 +517,7 @@ class EmbeddingClient:
 
             kwargs: dict[str, Any] = {"model_name": self.config.fastembed_model}
             if self.config.cache_dir:
-                cache_path = Path(self.config.cache_dir).expanduser()
+                cache_path = resolve_project_path(self.config.cache_dir)
                 cache_path.mkdir(parents=True, exist_ok=True)
                 kwargs["cache_dir"] = str(cache_path)
             self._fastembed_model = TextEmbedding(**kwargs)
@@ -540,7 +540,7 @@ class EmbeddingClient:
 
             kwargs: dict[str, Any] = {}
             if self.config.cache_dir:
-                cache_path = Path(self.config.cache_dir).expanduser()
+                cache_path = resolve_project_path(self.config.cache_dir)
                 cache_path.mkdir(parents=True, exist_ok=True)
                 kwargs["cache_folder"] = str(cache_path)
 

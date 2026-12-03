@@ -44,14 +44,23 @@ doc-rag init --device cpu        # or --device cuda
 ```
 Add `C:\path\to\doc_rag` (or `C:\path\to\doc_rag\scripts`) to your Windows User `PATH` to invoke `doc_rag` / `doc_rag.bat` from anywhere.
 
-### 2. Start Local LLM & Embedding Servers (`llama-server`, Default Ports `9992` & `9993`)
+**(Optional) For Intel CPU**  
+Install openvino for speedup ONNX Runtime
 
-The launcher automatically downloads prebuilt `llama-server` (into `.tools/llama.cpp/`), **MiniCPM5-2B-Q4_K_M** GGUF, and **harrier-oss-v1-270M-Q8_0** GGUF (94+ languages incl. EN & JA, 640d, 32K trained context, into `models/`), then starts both the chat LLM (`http://127.0.0.1:9992`, `--reasoning off`) and the dedicated embedding server (`http://127.0.0.1:9993`, `--embedding --pooling last`) if not already running:
+```bash
+.tools/uv/uv pip install --python .venv/bin/python openvino 
+``` 
+
+### 2. (Optional) Start Local LLM & Embedding Servers (`llama-server`)
+
+If the machine have GPU or AVX512 CPU, You should start llama-cpp for speedup and more accuracy index.  
+
+The launcher automatically downloads prebuilt `llama-server` (into `.tools/llama.cpp/`), **LFM2.5-1.2B** GGUF, and **harrier-oss-v1-270M** GGUF (94+ languages incl. EN & JA, 640d, 32K trained context, into `models/`), then starts both the chat LLM (`http://127.0.0.1:9992`, `--reasoning off`) and the dedicated embedding server (`http://127.0.0.1:9993`, `--embedding --pooling last`) if not already running:
 
 **Linux:**
 ```bash
 ./scripts/start_llama_server.sh cpu                  # CPU-only
-./scripts/start_llama_server.sh vulkan               # AMD / Intel / NVIDIA GPU via Vulkan
+./scripts/start_llama_server.sh vulkan               # AMD / Intel GPU via Vulkan
 ./scripts/start_llama_server.sh cuda                 # NVIDIA GPU via CUDA
 ./scripts/start_llama_server.sh vulkan --background  # Run in background
 ```

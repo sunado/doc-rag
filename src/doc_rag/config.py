@@ -103,6 +103,8 @@ class EmbeddingConfig(BaseModel):
 class OCRConfig(BaseModel):
     enabled: bool = True
     engine: Literal["rapidocr", "paddleocr", "auto"] = "rapidocr"
+    # RapidOCR PP-OCRv6 model tier: "medium" (default, higher accuracy & fewer retries), "small", or "tiny"
+    rapidocr_model: Literal["tiny", "small", "medium"] = "medium"
     # RapidOCR CPU runtime backend: "auto" uses OpenVINO if installed (faster on Intel Xeon), else ONNX Runtime
     rapidocr_backend: Literal["auto", "onnxruntime", "openvino"] = "auto"
     device: Literal["cpu", "cuda"] = "cpu"
@@ -349,6 +351,7 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
         "DOC_RAG_SENTENCE_TRANSFORMERS_MODEL": ("embedding", "sentence_transformers_model"),
         "DOC_RAG_EMBEDDING_CACHE_DIR": ("embedding", "cache_dir"),
         "DOC_RAG_OCR_ENGINE": ("ocr", "engine"),
+        "DOC_RAG_OCR_RAPIDOCR_MODEL": ("ocr", "rapidocr_model"),
         "DOC_RAG_OCR_DEVICE": ("ocr", "device"),
         "DOC_RAG_OCR_LANG": ("ocr", "lang"),
         "DOC_RAG_OCR_RETRY_ENGINE": ("ocr", "retry_engine"),

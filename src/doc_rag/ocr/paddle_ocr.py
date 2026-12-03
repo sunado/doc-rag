@@ -574,6 +574,7 @@ def _resolve_rapidocr_params(
     use_cls: bool = False,
     intra_threads: int = 0,
     backend: str = "onnxruntime",
+    model_tier: str | None = None,
 ) -> dict[str, Any]:
     """Build valid RapidOCR parameters supporting mixed EN/JA auto-detection via multilingual PP-OCRv6.
 
@@ -612,7 +613,13 @@ def _resolve_rapidocr_params(
 
     has_v6 = hasattr(OCRVersion, "PPOCRV6") and hasattr(ModelType, "MEDIUM")
     if use_multilingual_v6 and has_v6:
-        model_sz = ModelType.MEDIUM if high_accuracy else ModelType.SMALL
+        tier = (model_tier or ("medium" if high_accuracy else "small")).strip().lower()
+        if tier == "tiny" and hasattr(ModelType, "TINY"):
+            model_sz = ModelType.TINY
+        elif tier == "medium":
+            model_sz = ModelType.MEDIUM
+        else:
+            model_sz = ModelType.SMALL
         params["Det.ocr_version"] = OCRVersion.PPOCRV6
         params["Rec.ocr_version"] = OCRVersion.PPOCRV6
         params["Det.lang_type"] = "ch"
@@ -699,6 +706,7 @@ class PaddleOCRService:
         use_gpu = self.config.device == "cuda"
         backend = _resolve_rapidocr_backend(self.config.rapidocr_backend, use_gpu=use_gpu)
         intra_threads = resolve_intra_op_threads(self.config)
+        tier = "medium" if high_accuracy else (self.config.rapidocr_model or "medium")
         params = _resolve_rapidocr_params(
             self.config.lang,
             high_accuracy=high_accuracy,
@@ -706,6 +714,7 @@ class PaddleOCRService:
             use_cls=self.config.use_angle_cls,
             intra_threads=intra_threads,
             backend=backend,
+            model_tier=tier,
         )
         try:
             return RapidOCR(params=params), backend
@@ -723,6 +732,7 @@ class PaddleOCRService:
                     use_cls=self.config.use_angle_cls,
                     intra_threads=intra_threads,
                     backend="onnxruntime",
+                    model_tier=tier,
                 )
                 return RapidOCR(params=fb_params), "onnxruntime"
             raise
@@ -995,8 +1005,10 @@ class PaddleOCRService:
                 )
                 retried = True
 
-                # Retry 1: RapidOCR SERVER det+rec models on original image
-                if self.config.retry_engine in ("rapidocr_server", "auto"):
+                # Retry 1: Upgrade from SMALL/TINY to MEDIUM/SERVER det+rec models on original image.
+                # Skip when pass 1 already ran `medium` (go straight to enhanced preprocessing instead).
+                already_top_tier = (self.config.rapidocr_model or "medium").strip().lower() == "medium"
+                if self.config.retry_engine in ("rapidocr_server", "auto") and not already_top_tier:
                     srv = self._init_rapidocr_server()
                     if srv is not None:
                         try:

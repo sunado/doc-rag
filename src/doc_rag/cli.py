@@ -1027,6 +1027,7 @@ fallback_to_hash = true
 [ocr]
 enabled = true
 engine = "rapidocr"
+rapidocr_model = "medium"
 rapidocr_backend = "auto"
 device = "{device}"
 lang = "auto"

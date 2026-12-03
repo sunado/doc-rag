@@ -69,6 +69,8 @@ enabled = true
 # - "paddleocr": full PaddleOCR / PP-StructureV3 (heavier install, slower on CPU)
 # - "auto": prefer RapidOCR, fall back to PaddleOCR if installed
 engine = "rapidocr"
+# RapidOCR PP-OCRv6 model tier: "medium" (default, higher accuracy & fewer retries), "small", or "tiny"
+rapidocr_model = "medium"
 # RapidOCR CPU backend: "auto" uses Intel OpenVINO if installed (`pip install openvino`), else ONNX Runtime
 rapidocr_backend = "auto"
 # Hardware for OCR: "cpu" or "cuda"

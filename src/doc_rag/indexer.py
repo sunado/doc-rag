@@ -78,6 +78,9 @@ class DocumentIndexer:
             self.llm_client.close()
         if self._owns_emb:
             self.embedding_client.close()
+        close_ocr = getattr(self.ocr_service, "close", None)
+        if callable(close_ocr):
+            close_ocr()
 
     def __enter__(self) -> "DocumentIndexer":
         return self

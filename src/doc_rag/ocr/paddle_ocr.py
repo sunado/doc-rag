@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import re
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -268,7 +271,11 @@ def assess_ocr_quality(
         w, h = image_size
         has_cjk = any(("\u3040" <= ch <= "\u30ff") or ("\u4e00" <= ch <= "\u9fff") for ch in non_ws_chars)
         sparse_min = 10 if has_cjk else 25
-        if (w * h) >= 400_000 and char_count < sparse_min:
+        # Only flag sparse text on large images when confidence is also questionable;
+        # avoids wasting multi-pass retries on clean title/cover slides.
+        if (w * h) >= 400_000 and char_count < sparse_min and (
+            mean_conf < min_confidence or low_conf_ratio > 0.15
+        ):
             issues.append(f"sparse_text_for_large_image({char_count}chars)")
 
     # Composite quality score in [0, 1] rewarding confidence, completeness, and clean text
@@ -525,11 +532,48 @@ _RAPIDOCR_SPECIALIZED_LANG_MAP = {
 }
 
 
+def resolve_ocr_workers(config: OCRConfig) -> int:
+    """Resolve effective parallel OCR worker count for multi-image documents."""
+    pref = (config.engine or "rapidocr").strip().lower()
+    if config.device == "cuda" or config.use_llm_tool_calling or pref == "paddleocr":
+        return 1
+    if config.workers > 0:
+        return max(1, int(config.workers))
+    cpu = os.cpu_count() or 1
+    return min(4, max(1, cpu // 4))
+
+
+def resolve_intra_op_threads(config: OCRConfig, workers: int | None = None) -> int:
+    """Resolve per-worker ONNX/OpenVINO intra-op thread count to avoid vCPU contention."""
+    if config.device == "cuda":
+        return 0
+    if config.intra_op_threads > 0:
+        return max(1, int(config.intra_op_threads))
+    eff_workers = max(1, workers if workers is not None else resolve_ocr_workers(config))
+    cpu = os.cpu_count() or 1
+    return max(1, min(4, cpu // eff_workers))
+
+
+def _resolve_rapidocr_backend(backend: str, *, use_gpu: bool) -> str:
+    """Select RapidOCR runtime backend (`openvino` if installed on CPU, else `onnxruntime`)."""
+    if use_gpu:
+        return "onnxruntime"
+    pref = (backend or "auto").strip().lower()
+    if pref == "openvino":
+        return "openvino"
+    if pref == "auto" and importlib.util.find_spec("openvino") is not None:
+        return "openvino"
+    return "onnxruntime"
+
+
 def _resolve_rapidocr_params(
     lang: str,
     *,
     high_accuracy: bool,
     use_gpu: bool,
+    use_cls: bool = False,
+    intra_threads: int = 0,
+    backend: str = "onnxruntime",
 ) -> dict[str, Any]:
     """Build valid RapidOCR parameters supporting mixed EN/JA auto-detection via multilingual PP-OCRv6.
 
@@ -539,7 +583,7 @@ def _resolve_rapidocr_params(
     `ModelType.SERVER` on `PP-OCRv6` raises `Invalid OCR configuration`, so this helper pairs
     compatible `(ocr_version, lang_type, model_type)` combinations cleanly.
     """
-    from rapidocr import ModelType, OCRVersion  # type: ignore[import-not-found]
+    from rapidocr import EngineType, ModelType, OCRVersion  # type: ignore[import-not-found]
 
     raw = (lang or "auto").strip().lower()
     parts = [p.strip() for p in re.split(r"[,+/\s]+", raw) if p.strip()]
@@ -551,9 +595,20 @@ def _resolve_rapidocr_params(
 
     params: dict[str, Any] = {
         "Global.log_level": "warning",
-        "Global.use_cls": True,
-        "EngineConfig.onnxruntime.use_cuda": use_gpu,
+        "Global.use_cls": bool(use_cls or high_accuracy),
     }
+
+    if backend == "openvino" and not use_gpu and hasattr(EngineType, "OPENVINO"):
+        params["Det.engine_type"] = EngineType.OPENVINO
+        params["Rec.engine_type"] = EngineType.OPENVINO
+        params["Cls.engine_type"] = EngineType.OPENVINO
+        if intra_threads > 0:
+            params["EngineConfig.openvino.inference_num_threads"] = intra_threads
+    else:
+        params["EngineConfig.onnxruntime.use_cuda"] = use_gpu
+        if not use_gpu and intra_threads > 0:
+            params["EngineConfig.onnxruntime.intra_op_num_threads"] = intra_threads
+            params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
 
     has_v6 = hasattr(OCRVersion, "PPOCRV6") and hasattr(ModelType, "MEDIUM")
     if use_multilingual_v6 and has_v6:
@@ -607,38 +662,106 @@ class PaddleOCRService:
         self.config = config or OCRConfig()
         self._engine: Any = None
         self._engine_kind: str | None = None
+        self._owner_thread_id: int | None = None
+        self._tls = threading.local()
+        self._init_lock = threading.Lock()
+        self._pool: ThreadPoolExecutor | None = None
+        self._pool_workers: int = 0
         self._server_engine: Any = None
         self._server_engine_failed: bool = False
         self._paddle_fallback_engine: Any = None
         self._paddle_fallback_kind: str | None = None
         self._paddle_fallback_failed: bool = False
 
+    def get_worker_pool(self, workers: int) -> ThreadPoolExecutor:
+        """Return a reusable thread pool so worker threads keep their loaded OCR sessions across documents."""
+        eff = max(1, int(workers))
+        with self._init_lock:
+            if self._pool is None or self._pool_workers != eff:
+                if self._pool is not None:
+                    self._pool.shutdown(wait=False)
+                self._pool = ThreadPoolExecutor(max_workers=eff, thread_name_prefix="doc_rag_ocr")
+                self._pool_workers = eff
+            return self._pool
+
+    def close(self) -> None:
+        """Shut down any background OCR worker pool."""
+        with self._init_lock:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
+                self._pool_workers = 0
+
+    def _build_rapidocr_engine(self, *, high_accuracy: bool) -> tuple[Any, str]:
+        """Instantiate a RapidOCR engine with configured backend, thread count, and angle-cls settings."""
+        from rapidocr import RapidOCR  # type: ignore[import-not-found]
+
+        use_gpu = self.config.device == "cuda"
+        backend = _resolve_rapidocr_backend(self.config.rapidocr_backend, use_gpu=use_gpu)
+        intra_threads = resolve_intra_op_threads(self.config)
+        params = _resolve_rapidocr_params(
+            self.config.lang,
+            high_accuracy=high_accuracy,
+            use_gpu=use_gpu,
+            use_cls=self.config.use_angle_cls,
+            intra_threads=intra_threads,
+            backend=backend,
+        )
+        try:
+            return RapidOCR(params=params), backend
+        except Exception as exc:
+            if use_gpu or backend == "openvino":
+                logger.warning(
+                    "RapidOCR %s init failed (%s); falling back to CPU ONNX Runtime.",
+                    "CUDA" if use_gpu else "OpenVINO",
+                    exc,
+                )
+                fb_params = _resolve_rapidocr_params(
+                    self.config.lang,
+                    high_accuracy=high_accuracy,
+                    use_gpu=False,
+                    use_cls=self.config.use_angle_cls,
+                    intra_threads=intra_threads,
+                    backend="onnxruntime",
+                )
+                return RapidOCR(params=fb_params), "onnxruntime"
+            raise
+
+    def _get_rapidocr_engine(self) -> Any:
+        """Return a thread-safe RapidOCR engine for the current thread."""
+        tid = threading.get_ident()
+        if self._owner_thread_id == tid and self._engine is not None:
+            return self._engine
+        eng = getattr(self._tls, "engine", None)
+        if eng is None:
+            eng, _backend = self._build_rapidocr_engine(high_accuracy=False)
+            self._tls.engine = eng
+        return eng
+
     def _init_rapidocr_server(self) -> Any | None:
         """Lazily initialize higher-accuracy RapidOCR model (PP-OCRv6 MEDIUM / PP-OCRv5 SERVER) for retries."""
-        if self._server_engine is not None:
+        tid = threading.get_ident()
+        if self._owner_thread_id == tid and self._server_engine is not None:
             return self._server_engine
+        tls_srv = getattr(self._tls, "server_engine", None)
+        if tls_srv is not None:
+            return tls_srv
         if self._server_engine_failed:
             return None
 
         use_gpu = self.config.device == "cuda"
         try:
-            from rapidocr import RapidOCR  # type: ignore[import-not-found]
-
-            params = _resolve_rapidocr_params(
-                self.config.lang,
-                high_accuracy=True,
-                use_gpu=use_gpu,
+            eng, backend = self._build_rapidocr_engine(high_accuracy=True)
+            if self._owner_thread_id == tid:
+                self._server_engine = eng
+            else:
+                self._tls.server_engine = eng
+            logger.info(
+                "Initialized high-accuracy RapidOCR retry engine (backend=%s, device=%s)",
+                backend,
+                "cuda" if use_gpu else "cpu",
             )
-            try:
-                self._server_engine = RapidOCR(params=params)
-            except Exception as exc:
-                if use_gpu:
-                    params["EngineConfig.onnxruntime.use_cuda"] = False
-                    self._server_engine = RapidOCR(params=params)
-                else:
-                    raise exc
-            logger.info("Initialized high-accuracy RapidOCR retry engine (device=%s)", "cuda" if use_gpu else "cpu")
-            return self._server_engine
+            return eng
         except Exception as exc:
             logger.warning("RapidOCR high-accuracy retry model unavailable (%s).", exc)
             self._server_engine_failed = True
@@ -673,30 +796,20 @@ class PaddleOCRService:
             rgb.save(dst_path, format="PNG")
 
     def _init_rapidocr(self) -> bool:
-        """Initialize RapidOCR (ONNX Runtime multilingual PP-OCRv6 by default) for fast CPU/CUDA inference."""
+        """Initialize RapidOCR (multilingual PP-OCRv6 via OpenVINO/ONNX Runtime) for fast CPU/CUDA inference."""
         use_gpu = self.config.device == "cuda"
 
         try:
-            from rapidocr import RapidOCR  # type: ignore[import-not-found]
-
-            params = _resolve_rapidocr_params(
-                self.config.lang,
-                high_accuracy=False,
-                use_gpu=use_gpu,
-            )
-            try:
-                self._engine = RapidOCR(params=params)
-            except Exception as exc:
-                if use_gpu:
-                    logger.warning("RapidOCR CUDA init failed (%s); falling back to CPU ONNX Runtime.", exc)
-                    params["EngineConfig.onnxruntime.use_cuda"] = False
-                    self._engine = RapidOCR(params=params)
-                else:
-                    raise
+            eng, backend = self._build_rapidocr_engine(high_accuracy=False)
+            self._engine = eng
+            self._owner_thread_id = threading.get_ident()
             self._engine_kind = "rapidocr"
             logger.info(
-                "Initialized RapidOCR (ONNX Runtime, lang=%s) on %s",
+                "Initialized RapidOCR (backend=%s, lang=%s, use_cls=%s, threads=%d) on %s",
+                backend,
                 self.config.lang,
+                self.config.use_angle_cls,
+                resolve_intra_op_threads(self.config),
                 "cuda" if use_gpu else "cpu",
             )
             return True
@@ -838,7 +951,8 @@ class PaddleOCRService:
         if not path.exists():
             raise FileNotFoundError(f"Image file not found: {path}")
 
-        self._init_engine()
+        with self._init_lock:
+            self._init_engine()
         assert self._engine is not None
 
         if self._engine_kind == "rapidocr":
@@ -848,7 +962,8 @@ class PaddleOCRService:
             except Exception:
                 img_size = None
 
-            res = self._engine(str(path))
+            active_engine = self._get_rapidocr_engine()
+            res = active_engine(str(path))
             detections = self._extract_rapidocr_detections(res)
             md, has_table = ocr_boxes_to_markdown(
                 detections,
@@ -911,8 +1026,13 @@ class PaddleOCRService:
 
                 # Retry 2: Enhanced image preprocessing (border + upscale + autocontrast + sharpen)
                 if best_quality["needs_retry"]:
-                    active_retry_eng = self._server_engine or self._engine
-                    eng_label = "rapidocr_server_enhanced" if self._server_engine is not None else "rapidocr_enhanced"
+                    tid_srv = (
+                        self._server_engine
+                        if self._owner_thread_id == threading.get_ident()
+                        else getattr(self._tls, "server_engine", None)
+                    )
+                    active_retry_eng = tid_srv or active_engine
+                    eng_label = "rapidocr_server_enhanced" if tid_srv is not None else "rapidocr_enhanced"
                     try:
                         with tempfile.TemporaryDirectory(prefix="doc_rag_ocr_") as tmp_dir:
                             enh_path = Path(tmp_dir) / "enhanced.png"

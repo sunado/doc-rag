@@ -110,6 +110,7 @@ def test_index_and_hash_based_update_lifecycle(tmp_path: Path) -> None:
     cfg.embedding.provider = "hash"
     cfg.embedding.dimension = 128
     cfg.indexing.extract_kg_with_llm = False
+    cfg.ocr.use_llm_tool_calling = True
 
     stub_llm = StubLLMClient()
     with DocumentIndexer(

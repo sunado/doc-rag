@@ -75,6 +75,8 @@ class EmbeddingConfig(BaseModel):
     model: str = "harrier-oss-v1-270m"
     fastembed_model: str = "nomic-ai/nomic-embed-text-v1.5-Q"
     sentence_transformers_model: str = "microsoft/harrier-oss-v1-270m"
+    # PyTorch dtype for local sentence-transformers ("float32" avoids slow CPU bfloat16 emulation)
+    dtype: Literal["float32", "float16", "bfloat16", "auto"] = "float32"
     cache_dir: str = "models/embeddings"
     dimension: int = 640
     fallback_to_fastembed: bool = True
@@ -84,16 +86,25 @@ class EmbeddingConfig(BaseModel):
 class OCRConfig(BaseModel):
     enabled: bool = True
     engine: Literal["rapidocr", "paddleocr", "auto"] = "rapidocr"
+    # RapidOCR CPU runtime backend: "auto" uses OpenVINO if installed (faster on Intel Xeon), else ONNX Runtime
+    rapidocr_backend: Literal["auto", "onnxruntime", "openvino"] = "auto"
     device: Literal["cpu", "cuda"] = "cpu"
     # "auto" uses RapidOCR multilingual PP-OCRv6 (auto-detects mixed EN + JA + ZH + 100+ langs)
     lang: str = "auto"
+    # Disable 180-deg angle classifier on first pass (zero loss on upright docs; enabled automatically on retry)
+    use_angle_cls: bool = False
+    # Parallel OCR worker count on CPU (0 = auto based on CPU cores, 1 = sequential)
+    workers: int = 0
+    # ONNX/OpenVINO intra-op threads per worker (0 = auto-balanced to avoid vCPU contention)
+    intra_op_threads: int = 0
     use_structure_v3: bool = True
-    use_llm_tool_calling: bool = True
+    # Disabled by default: direct RapidOCR + Markdown table layout is faster and avoids 1.2B LLM table truncation
+    use_llm_tool_calling: bool = False
     auto_fallback_unparsed: bool = True
     # Quality assessment & automatic retry with stronger OCR model / preprocessing when output looks bad
     enable_quality_retry: bool = True
-    min_confidence: float = 0.82
-    retry_engine: Literal["rapidocr_server", "paddleocr", "auto", "none"] = "auto"
+    min_confidence: float = 0.78
+    retry_engine: Literal["rapidocr_server", "paddleocr", "auto", "none"] = "rapidocr_server"
     # Optional stronger LLM model/endpoint for retrying OCR Markdown cleanup if primary LLM truncates/corrupts output
     retry_llm_model: str = ""
     retry_llm_base_url: str = ""

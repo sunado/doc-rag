@@ -148,3 +148,46 @@ def test_mixed_en_ja_ocr_params_and_quality_scoring() -> None:
     )
     assert q["needs_retry"] is False
     assert q["issues"] == []
+
+
+def test_fast_safe_ocr_defaults_and_cover_slide_quality() -> None:
+    from doc_rag.ocr.paddle_ocr import (
+        _resolve_rapidocr_params,
+        resolve_intra_op_threads,
+        resolve_ocr_workers,
+    )
+
+    cfg = OCRConfig()
+    assert cfg.use_llm_tool_calling is False
+    assert cfg.use_angle_cls is False
+    assert cfg.rapidocr_backend == "auto"
+
+    # Parallel workers auto-resolve on CPU when LLM tool-calling is off, and force 1 when on
+    assert resolve_ocr_workers(cfg) >= 1
+    assert resolve_ocr_workers(OCRConfig(use_llm_tool_calling=True)) == 1
+    assert resolve_ocr_workers(OCRConfig(workers=3)) == 3
+    assert resolve_intra_op_threads(OCRConfig(intra_op_threads=2), workers=4) == 2
+
+    p_fast = _resolve_rapidocr_params("auto", high_accuracy=False, use_gpu=False, use_cls=False, intra_threads=4)
+    p_retry = _resolve_rapidocr_params("auto", high_accuracy=True, use_gpu=False, use_cls=False, intra_threads=4)
+    assert p_fast["Global.use_cls"] is False
+    assert p_retry["Global.use_cls"] is True
+    assert p_fast["EngineConfig.onnxruntime.intra_op_num_threads"] == 4
+
+    # Clean high-confidence cover slide should not trigger a wasted sparse-text retry
+    cover_q = assess_ocr_quality(
+        [([[100, 100], [600, 100], [600, 180], [100, 180]], "OWASP Top 10", 0.91)],
+        "OWASP Top 10",
+        image_size=(4000, 2250),
+        min_confidence=0.78,
+    )
+    assert cover_q["needs_retry"] is False
+
+    # Low-confidence sparse scan should still trigger retry
+    blurry_q = assess_ocr_quality(
+        [([[100, 100], [600, 100], [600, 180], [100, 180]], "0W4SP T0p", 0.62)],
+        "0W4SP T0p",
+        image_size=(4000, 2250),
+        min_confidence=0.78,
+    )
+    assert blurry_q["needs_retry"] is True

@@ -543,7 +543,33 @@ class EmbeddingClient:
                 cache_path = Path(self.config.cache_dir).expanduser()
                 cache_path.mkdir(parents=True, exist_ok=True)
                 kwargs["cache_folder"] = str(cache_path)
-            self._st_model = SentenceTransformer(self.config.sentence_transformers_model, **kwargs)
+
+            # Resolve PyTorch dtype (default "float32" avoids slow CPU bfloat16 emulation)
+            try:
+                import torch  # type: ignore[import-not-found]
+
+                dtype_pref = (self.config.dtype or "float32").strip().lower()
+                dtype_map = {
+                    "float32": torch.float32,
+                    "float16": torch.float16,
+                    "bfloat16": torch.bfloat16,
+                }
+                if dtype_pref in dtype_map:
+                    kwargs["model_kwargs"] = {"dtype": dtype_map[dtype_pref]}
+                elif dtype_pref == "auto":
+                    has_accel = torch.cuda.is_available() or (
+                        hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+                    )
+                    if not has_accel:
+                        kwargs["model_kwargs"] = {"dtype": torch.float32}
+            except Exception:
+                pass
+
+            try:
+                self._st_model = SentenceTransformer(self.config.sentence_transformers_model, **kwargs)
+            except TypeError:
+                kwargs.pop("model_kwargs", None)
+                self._st_model = SentenceTransformer(self.config.sentence_transformers_model, **kwargs)
 
         prepared = _prepare_embedding_inputs(
             self.config.sentence_transformers_model,

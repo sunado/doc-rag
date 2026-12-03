@@ -572,8 +572,12 @@ def _build_baseline_profile(config: AppConfig) -> RuntimeProfile:
             ocr_init = 0.8
             ocr_per_img = 0.25
         else:
+            from doc_rag.ocr.paddle_ocr import resolve_ocr_workers
+
             ocr_init = 0.8
-            ocr_per_img = 1.0 * cpu_factor
+            eff_workers = resolve_ocr_workers(config.ocr)
+            parallel_gain = min(2.2, 1.0 + 0.35 * max(0, eff_workers - 1))
+            ocr_per_img = (0.95 * cpu_factor) / parallel_gain
     else:
         if config.ocr.device == "cuda":
             ocr_init = 4.0 if config.ocr.use_structure_v3 else 2.0

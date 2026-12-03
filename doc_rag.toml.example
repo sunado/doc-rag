@@ -52,6 +52,8 @@ api_key = "not-needed"
 model = "harrier-oss-v1-270m"
 fastembed_model = "nomic-ai/nomic-embed-text-v1.5-Q"
 sentence_transformers_model = "microsoft/harrier-oss-v1-270m"
+# PyTorch dtype for local sentence-transformers ("float32" avoids slow CPU bfloat16 emulation)
+dtype = "float32"
 cache_dir = "models/embeddings"
 # Vector dimension (640d for harrier-oss-v1-270m; auto-probed on fresh DB creation)
 dimension = 640
@@ -63,24 +65,32 @@ fallback_to_hash = true
 # OCR engine configuration
 enabled = true
 # Engine:
-# - "rapidocr" (default): PP-OCRv6 models via ONNX Runtime — fast setup & 5-15x faster on CPU with high accuracy
+# - "rapidocr" (default): PP-OCRv6 models via OpenVINO/ONNX Runtime — fast setup & 5-15x faster on CPU with high accuracy
 # - "paddleocr": full PaddleOCR / PP-StructureV3 (heavier install, slower on CPU)
 # - "auto": prefer RapidOCR, fall back to PaddleOCR if installed
 engine = "rapidocr"
+# RapidOCR CPU backend: "auto" uses Intel OpenVINO if installed (`pip install openvino`), else ONNX Runtime
+rapidocr_backend = "auto"
 # Hardware for OCR: "cpu" or "cuda"
 device = "cpu"
 # "auto" uses RapidOCR multilingual PP-OCRv6 (reads mixed EN + JA + ZH + 100+ languages automatically)
 lang = "auto"
+# Skip 180-deg angle classifier on first pass (zero loss on upright docs; enabled automatically on retry)
+use_angle_cls = false
+# Parallel OCR workers on CPU (0 = auto based on CPU cores, 1 = sequential)
+workers = 0
+# ONNX/OpenVINO intra-op threads per worker (0 = auto-balanced to avoid vCPU contention)
+intra_op_threads = 0
 # Used only when engine = "paddleocr"
 use_structure_v3 = true
-# Always invoke OCR through LLM tool calls during indexing
-use_llm_tool_calling = true
+# Disabled by default: direct RapidOCR + Markdown table layout is faster and avoids 1.2B LLM table truncation
+use_llm_tool_calling = false
 # If a small 4-bit LLM misses an image tool call, run OCR directly on remaining images so nothing is lost
 auto_fallback_unparsed = true
 # Quality check & automatic retry with stronger OCR model (RapidOCR SERVER / enhanced image / PaddleOCR)
 enable_quality_retry = true
-min_confidence = 0.82
-retry_engine = "auto"
+min_confidence = 0.78
+retry_engine = "rapidocr_server"
 # Optional stronger LLM model/endpoint to retry OCR Markdown cleanup if primary LLM truncates/corrupts output
 retry_llm_model = ""
 retry_llm_base_url = ""

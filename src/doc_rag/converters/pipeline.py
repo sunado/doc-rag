@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -20,6 +21,7 @@ from doc_rag.converters.text_converter import convert_text_or_markdown
 from doc_rag.converters.xlsx_converter import convert_xls, convert_xlsx
 from doc_rag.llm.tools import ImageOCRAgent
 from doc_rag.models import ConvertedDocument
+from doc_rag.ocr.paddle_ocr import resolve_ocr_workers
 
 logger = logging.getLogger(__name__)
 
@@ -93,23 +95,39 @@ def convert_single_document(
     fallback_used = 0
 
     if run_ocr and config.ocr.enabled and conv.images and ocr_agent is not None:
+        # Pre-extract surrounding contexts against the original markdown before parallel OCR
+        image_contexts: list[str] = []
         for img in conv.images:
-            if on_status:
-                on_status(f"OCR ({img.location_label}): {img.image_path.name}")
             idx = markdown.find(img.placeholder_token)
             context = ""
             if idx != -1:
                 context = markdown[max(0, idx - 300) : min(len(markdown), idx + 300)]
+            image_contexts.append(context)
 
+        def _run_one_ocr(item: tuple[int, str]) -> tuple[str, bool, bool]:
+            i, ctx = item
+            img = conv.images[i]
+            if on_status:
+                on_status(f"OCR ({img.location_label}): {img.image_path.name}")
             try:
-                ocr_md, used_tool, used_fb = ocr_agent.parse_image_via_llm_tool(
-                    img,
-                    surrounding_context=context,
-                )
+                return ocr_agent.parse_image_via_llm_tool(img, surrounding_context=ctx)
             except Exception as exc:
                 logger.warning("OCR skipped for %s: %s", img.image_path.name, exc)
-                ocr_md, used_tool, used_fb = "", False, False
+                return ("", False, False)
 
+        workers = resolve_ocr_workers(config.ocr)
+        if workers > 1 and len(conv.images) > 1 and not config.ocr.use_llm_tool_calling:
+            pool_getter = getattr(ocr_agent.ocr_service, "get_worker_pool", None)
+            if callable(pool_getter):
+                pool = pool_getter(workers)
+                ocr_results = list(pool.map(_run_one_ocr, enumerate(image_contexts)))
+            else:
+                with ThreadPoolExecutor(max_workers=min(workers, len(conv.images))) as pool:
+                    ocr_results = list(pool.map(_run_one_ocr, enumerate(image_contexts)))
+        else:
+            ocr_results = [_run_one_ocr((i, ctx)) for i, ctx in enumerate(image_contexts)]
+
+        for img, (ocr_md, used_tool, used_fb) in zip(conv.images, ocr_results):
             if used_tool:
                 tool_calls_used += 1
             if used_fb:
